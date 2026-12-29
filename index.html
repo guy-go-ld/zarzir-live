@@ -35,7 +35,7 @@ button:focus-visible,.wheel:focus-visible,.knob:focus-visible{outline:2px solid 
 .key.on,.key.auto{background:color-mix(in srgb,var(--wash) 72%,var(--paper))}.key.black.on,.key.black.auto{background:var(--ink)}
 .fresh .key:not(.black){animation:b 3.4s calc(var(--x)*.1s) infinite}@keyframes b{0%,45%,100%{transform:none}20%{transform:translateY(5px)}}
 #say{position:absolute;left:50%;top:22px;transform:translateX(-50%);max-width:min(88vw,460px);padding:9px 18px;background:var(--paper);border:1.3px solid var(--ink);border-radius:14px 18px 13px 17px;text-align:center;opacity:0;pointer-events:none;transition:opacity .3s}#say.show{opacity:1}
-.real #desk,.quiet #desk,.quiet nav{display:none}
+.nodesk #desk,.quiet #desk,.quiet nav{display:none}
 @media(max-width:700px){#desk{padding:0 10px 12px;gap:10px;grid-template:"synth master master" auto "pads pads tape" auto "wheels keys keys" auto/auto 1fr auto}#pads{grid-template-columns:repeat(4,1fr);height:48px}.pad{width:auto}.wheel{width:30px}.knob,.knob svg{width:48px;height:48px}.btn{width:46px;height:46px}#synth{gap:4px}#master{gap:4px;justify-content:space-between}#tape{gap:8px}nav{top:8px;right:10px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
@@ -44,7 +44,7 @@ button:focus-visible,.wheel:focus-visible,.knob:focus-visible{outline:2px solid 
 <canvas id="sky" role="img" aria-label="A pencil drawing of a flock of starlings that takes the shape of the sound"></canvas>
 <h1>זרזיר 2.0</h1>
 <p id="say" role="status"></p>
-<nav><button id="demo" type="button" aria-label="Play an example" title="Example"><svg viewBox="0 0 24 24"><path d="M8 5l11 7-11 7.500z"/></svg></button><button id="view" type="button" aria-label="One screen, inside the room, four walls" title="One screen / room / four walls (Tab)"><svg viewBox="0 0 24 24"><path d="M3 5l5 3v8l-5 3zM8 8h8v8H8zM16 8l5-3v14l-5-3"/></svg></button><button id="full" type="button" aria-label="Full screen" title="Full screen"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg></button></nav>
+<nav><button id="demo" type="button" aria-label="Play an example" title="Example"><svg viewBox="0 0 24 24"><path d="M8 5l11 7-11 7.500z"/></svg></button><button id="view" type="button" aria-label="One screen, inside the room, four walls" title="One screen / room / four walls (Tab)"><svg viewBox="0 0 24 24"><path d="M3 5l5 3v8l-5 3zM8 8h8v8H8zM16 8l5-3v14l-5-3"/></svg></button><button id="show" type="button" aria-label="Show or hide the keyboard" title="Show or hide the keyboard (Enter)"><svg viewBox="0 0 24 24"><path d="M4 6h16v12H4zM9.300 6v12M14.700 6v12"/><path d="M7.700 6h3.200v6.500H7.700zM13.100 6h3.200v6.500h-3.200z" fill="currentColor"/></svg></button><button id="full" type="button" aria-label="Full screen" title="Full screen"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg></button></nav>
 <div id="desk"><div id="synth" role="group" aria-label="The held note"></div><div id="master" role="group" aria-label="The whole piece"></div><div id="tape" role="group" aria-label="Recording"></div><div id="wheels"></div><div id="keys"></div><div id="pads"></div></div>
 <script>
 {
@@ -331,8 +331,11 @@ let sayT=0;function say(m,ms=4200){const s=$('say');s.textContent=m;s.classList.
 const NAV={demo(){if(ghost){ghost=null;liftAll();finish();return}audio();if(!ac)return;finish();K.tempo=.25;ghost={b:Math.ceil(B()/LEN)*LEN,k:0,up:[]}},view(){view=(view+1)%3;fit()},neg(){neg=!neg;body.classList.toggle('neg',neg);wash=true},
  async full(){const on=()=>document.fullscreenElement||document.webkitFullscreenElement;if(on()){(document.exitFullscreen||document.webkitExitFullscreen).call(document);return}const e=document.documentElement,go=e.requestFullscreen||e.webkitRequestFullscreen;try{if(!go)throw 0;await Promise.race([go.call(e),new Promise(q=>setTimeout(q,700))])}catch(_){}if(!on()){quiet(true);say('Full screen is blocked here, so this is the drawing alone. Click it to go back.')}}};
 for(const id in NAV)$(id)?.addEventListener('click',()=>{NAV[id]();$(id).blur()});
+/* the keyboard on the screen shows everything the real one does. Enter hides it for a guest, and the choice is remembered */
+NAV.show=v=>{const hide=typeof v==='boolean'?!v:!body.classList.contains('nodesk');body.classList.toggle('nodesk',hide);try{localStorage.setItem('zarzir-desk',hide?'hidden':'')}catch(_){}fit()};$('show').addEventListener('click',()=>{NAV.show();$('show').blur()});
+try{if(localStorage.getItem('zarzir-desk')==='hidden')body.classList.add('nodesk')}catch(_){}
 let soft=false;function quiet(v){soft=v;body.classList.toggle('quiet',v);fit()}
-const HOST={KeyR:record,Backspace:del,Tab:NAV.view,KeyN:NAV.neg,Digit0:finish,Enter:()=>quiet(!soft),KeyM:()=>teachStart(),KeyZ:()=>turn('drums',K.drums-.08),KeyX:()=>turn('drums',K.drums+.08),ArrowLeft:()=>{grab('stretch',800);turn('stretch',K.stretch-.15)},ArrowRight:()=>{grab('stretch',800);turn('stretch',K.stretch+.15)},ArrowUp:()=>{grab('lift');pull=1},ArrowDown:()=>{grab('lift');pull=0},KeyC:()=>turn('tempo',K.tempo-.05),KeyV:()=>turn('tempo',K.tempo+.05),KeyB:()=>turn('wave',K.wave-.1),Comma:()=>turn('reverb',K.reverb-.08),Period:()=>turn('reverb',K.reverb+.08),Minus:()=>turn('delay',K.delay-.08),Equal:()=>turn('delay',K.delay+.08),Digit7:()=>turn('bite',K.bite-.1),Digit8:()=>turn('bite',K.bite+.1),Slash:()=>turn('wave',K.wave+.1)};
+const HOST={KeyR:record,Backspace:del,Tab:NAV.view,KeyN:NAV.neg,Digit0:finish,Enter:()=>soft?quiet(false):NAV.show(),KeyM:()=>teachStart(),KeyZ:()=>turn('drums',K.drums-.08),KeyX:()=>turn('drums',K.drums+.08),ArrowLeft:()=>{grab('stretch',800);turn('stretch',K.stretch-.15)},ArrowRight:()=>{grab('stretch',800);turn('stretch',K.stretch+.15)},ArrowUp:()=>{grab('lift');pull=1},ArrowDown:()=>{grab('lift');pull=0},KeyC:()=>turn('tempo',K.tempo-.05),KeyV:()=>turn('tempo',K.tempo+.05),KeyB:()=>turn('wave',K.wave-.1),Comma:()=>turn('reverb',K.reverb-.08),Period:()=>turn('reverb',K.reverb+.08),Minus:()=>turn('delay',K.delay-.08),Equal:()=>turn('delay',K.delay+.08),Digit7:()=>turn('bite',K.bite-.1),Digit8:()=>turn('bite',K.bite+.1),Slash:()=>turn('wave',K.wave+.1)};
 addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey||(e.target.closest?.('nav')&&(e.code==='Enter'||e.code==='Space')))return;const c=e.code,dk=DR[+c.replace('Digit','')-1];if(!(c in PC)&&!HOST[c]&&!dk&&c!=='Space')return;e.preventDefault();if(e.repeat)return;ghost=null;if(c in PC)press(PC[c]);else if(dk)pad(dk,.9);else if(c==='Space'){audio();held.stop=1}else HOST[c]()});
 addEventListener('keyup',e=>{if(e.code in PC)lift(PC[e.code]);const dk=DR[+e.code.replace('Digit','')-1];if(dk)delete padHeld[dk];if(e.code==='ArrowUp'||e.code==='ArrowDown'){letNote();pull=.5}if(e.code==='Space')delete held.stop});
 const letGo=()=>{for(const d of DR)delete padHeld[d];if(pull!==null)pull=.5;if(!ghost)liftAll();delete held.stop};addEventListener('blur',letGo);document.addEventListener('visibilitychange',()=>{letGo();if(ac)document.hidden?ac.suspend():ac.resume()});
@@ -350,7 +353,7 @@ const midi={name:'',map:{},base:48,down:{},step:-1},TEACH=[['drums','Turn knob C
 try{const m3=localStorage.getItem('zarzir3'),m2=localStorage.getItem('zarzir2'),m=m3||m2;if(m)midi.map=JSON.parse(m);if(!m3)for(const k in midi.map)midi.map[k]={wave:'reverb',space:'delay'}[midi.map[k]]||midi.map[k];if(!m3){const o=JSON.parse(localStorage.getItem('oxygen25')||'{}'),t={beat:'drums',tempo:'tempo',mood:'reverb',split:'delay',wave:'wave',fat:'bite',rec:'rec',del:'del',p0:'pk',p1:'ps',p2:'ph',p3:'pc',p4:'pk',p5:'ps',p6:'ph',p7:'pc'};for(const k in o)if(t[o[k]]&&!(k in midi.map)&&(!m||/^(p|wave|bite)/.test(t[o[k]])))midi.map[k]=t[o[k]]}}catch(_){}
 function teachStart(){if(midi.step>=0){midi.step++;if(midi.step>=TEACH.length){midi.step=-1;return say('Done')}}else{if(!midi.name)return connect(true);midi.step=0;midi.map={}}say(TEACH[midi.step][1]+'  (M skips)',1e7)}
 function onMidi(e){
- const[st,a,d=0]=e.data,ty=st&0xf0,ch=st&15;if(st>=0xf0)return;touch=performance.now();ghost=null;if(!body.classList.contains('real')){body.classList.add('real');fit();if(midi.step<0)say(e.target?.name||midi.name||'MIDI')}audio();if(ac&&ac.state!=='running')say('Click the drawing once to start the sound.');
+ const[st,a,d=0]=e.data,ty=st&0xf0,ch=st&15;if(st>=0xf0)return;touch=performance.now();ghost=null;if(!body.classList.contains('real')){body.classList.add('real');if(midi.step<0)say(e.target?.name||midi.name||'MIDI')}audio();if(ac&&ac.state!=='running')say('Click the drawing once to start the sound.');
  const note=ty===0x90||ty===0x80,on=ty===0x90&&d>0,id=(note?'n':'c')+ch+'.'+a;
  if(midi.step>=0){if((ty===0xb0&&a!==1&&d)||(on&&(ch===9||TEACH[midi.step][0][0]==='p'))){if(midi.map[id])return;midi.map[id]=TEACH[midi.step][0];if(++midi.step>=TEACH.length){midi.step=-1;say('Done')}else say(TEACH[midi.step][1]+'  (M skips)',1e7);try{localStorage.setItem('zarzir3',JSON.stringify(midi.map))}catch(_){}}return}
  const to=midi.map[id];if(to==='rec'||to==='del'){if(note?on:d)to==='rec'?record():del();return}
@@ -360,7 +363,7 @@ function onMidi(e){
  if(ty===0xb0){if(a===1){if(caught||d/127>K.stretch)grab('stretch',900);turn('stretch',d/127);return}let t=to;if(!t&&a!==64&&a<120){t=['drums','tempo','reverb','delay','wave','bite'].find(q=>!Object.values(midi.map).includes(q));if(t)midi.map[id]=t}if(t in K)turn(t,d/127)}
 }
 /* finding the keyboard. It says what it found, and when it fails it says why; M looks again.
-   The controls on the screen step aside only when the first real signal arrives */
+   'real' means that a real signal has arrived */
 const VIRTUAL=/\bIAC\b|network|session|through/i;let access=null;
 async function connect(asked){
  if(window.parent!==window){try{access=access||await navigator.requestMIDIAccess()}catch(_){if(asked)say('A keyboard cannot connect inside Claude. Open the downloaded file in Chrome.',9000);return}}
@@ -371,7 +374,7 @@ async function connect(asked){
 function find(asked){
  const was=midi.name;midi.name='';for(const i of access.inputs.values()){i.onmidimessage=onMidi;if(i.state!=='disconnected'&&!VIRTUAL.test(i.name||''))midi.name=midi.name||i.name||'MIDI'}
  if(midi.name&&midi.name!==was)say(midi.name+' is connected. Press a key on it.',7000);
- if(!midi.name){if(was){midi.step=-1;say('The keyboard was disconnected.')}else if(asked)say('MIDI is allowed, but no keyboard is seen. Check its cable and power, then press M again.',9000);if(body.classList.contains('real')){body.classList.remove('real');fit()}}
+ if(!midi.name){if(was){midi.step=-1;say('The keyboard was disconnected.')}else if(asked)say('MIDI is allowed, but no keyboard is seen. Check its cable and power, then press M again.',9000);body.classList.remove('real')}
 }
 connect(false);
 
