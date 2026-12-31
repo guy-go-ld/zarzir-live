@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ריקוד הזרזירים, מכחול</title>
+<title>ריקוד הזרזירים, טבע</title>
 <meta name="claude:search" content="An ink painting you can play, in the manner of sumi-e. One flock of starlings, dabbed with a brush on warm sand-coloured paper, takes the shape of the sound. The canvas is empty but for the birds, a small red sun and a breath of cloud. Every note is one brush stroke and the starlings are its ink: hold to draw it on, let go and it runs dry into birds. Recorded strokes stay and make a city, until the flock is spent and all of it flies home.">
 <style>
 /* the tones of the drawing, all in one place (the picture reads them from TONE in the script) */
@@ -179,24 +179,438 @@ function schedule(){
  cursor=to;
 }
 
+/* ================= the brush =================
+   One stroke of a soft pointed brush, as physics. You move the HAND; the ink is what the hair does behind it.
+   No outline and no final shape is ever given to it. Ink that the brush has left is never touched again.
+
+   What each rule rests on (M = measured in teaching videos, P = published, C = my choice):
+   1 hold   M  the tip stays where it landed while the hand runs ahead; the belly is laid down from the tip forward
+   2 tow    P  after that the hair is towed like a trailer: d(alpha)/ds = -sin(alpha)/r   (Karimov et al. 2024)
+   3 press  P  width grows with how deep the hair is pressed, close to a straight line      (Jin 2023, Karimov 2024)
+   4 widen  M  a point goes on widening for as long as the hair still lies on it, then it is final
+   5 lift   M  as the hand rises it gets further ahead of the ink
+   6 speed  P  the hand slows in a bend, v ~ R^(1/3); and M it speeds up towards the end of a pull
+   7 load   P  ink is lost in proportion to what is left in the brush: exponential, never linear
+   8 dry    P  dry marks need a thirsty brush AND speed, and stop growing past a certain speed  (Jin 2023)
+   9 soak   P  wet ink walks out of the line as sqrt(time), and stops when its water is spent   (Kim 2011, Ishimoto 2026)
+
+   All lengths are in the units of the picture. w is HALF the width of the line at full press, as k.w is in the piece. */
+const Brush=(()=>{
+ const clamp=(v,a,b)=>v<a?a:v>b?b:v,ss=(a,b,v)=>{v=clamp((v-a)/(b-a),0,1);return v*v*(3-2*v)};
+ const HAIR={
+  lag:1.1,     /* C hand to ink at full press, in w   (measured: about 1 to 4) */
+  rise:2.9,    /* C how much further when the hand lifts, in w   (measured: up to about 5 in all) */
+  lie:4.2,     /* C hair lying on the paper at full press, in w */
+  cone:.24,    /* C how fast the point opens: half width per length from the tip */
+  soft:.80,    /* C width ~ press^soft. 1 is the straight line of the papers; a little less keeps thin ends alive */
+  reach:38,    /* C how far a full brush paints before 63% of its ink is gone, in w */
+  soak:.066    /* P 1.64 mm2/s on washi (Ishimoto 2026), for a line whose half width is 5 mm: in w2 per second */
+ };
+ /* k: any object; it is filled with the same arrays the piece already draws from (x y nx ny ww l S tau), plus wet.
+    settle(i,ds): called once for each point, when the hair has left it and it is final. This is where birds come down */
+ function on(k,{w,dry=.4,water=.5,hair={},settle}={}){
+  const H={...HAIR,...hair};
+  Object.assign(k,{x:[],y:[],nx:[],ny:[],ww:[],l:[],S:[],tau:[],wet:[],w,dist:0});
+  let hx=0,hy=0,cx=0,cy=0,ax=0,ay=0,tip=0,full=1,done=0,down=false,z0=0,vel=0;
+  const lagOf=z=>w*(H.lag+H.rise*(1-z)**1.5);
+  function mark(z,dt,t){
+   const n=k.x.length,ds=n?Math.hypot(cx-k.x[n-1],cy-k.y[n-1]):0;
+   k.dist+=ds;
+   /* 1: the tip is held until all the hair that can lie down is lying; then it is dragged along */
+   tip=Math.max(tip,k.dist-Math.max(.35*w,H.lie*w*z));
+   const v=ds/Math.max(dt,1e-4)/w;vel+=(v-vel)*.5;
+   k.x.push(cx);k.y.push(cy);k.nx.push(-ay);k.ny.push(ax);k.l.push(k.dist/w);k.ww.push(0);k.tau.push(t);
+   k.wet.push(0);k.S.push(0);
+   /* 8: thirst and speed together, and a ceiling */
+   k.S[n]=clamp((1-full)+dry*.45*ss(4,13,vel)*(.35+.65*(1-full)),0,1);
+   open(z,dt);
+   /* 7: what goes on the paper is a share of what is left */
+   full*=Math.exp(-2*k.ww[n]*ds/(w*w*H.reach*(1.3-.75*dry)));
+  }
+  /* 4: everything under the hair may still open; behind the tip nothing changes any more */
+  function open(z,dt){
+   const top=w*z**H.soft;
+   for(let i=k.x.length-1;i>=done;i--){const d=k.l[i]*w-tip;if(d<0)break;const W=Math.min(H.cone*d+.05*w*z,top);if(W>k.ww[i])k.ww[i]=W;k.wet[i]+=water*dt*full*z}
+   while(done<k.x.length&&k.l[done]*w<tip-1e-9){leave(done++)}
+  }
+  const leave=i=>settle&&settle(i,i?(k.l[i]-k.l[i-1])*w:0);
+  return{k,
+   get hand(){return[hx,hy]},get ink(){return[cx,cy]},get left(){return full},get tipAt(){return tip},
+   /* the hand is at x, y; z is how deep the brush is pressed, 0 to 1; dt in seconds */
+   move(x,y,z,dt,t=0){
+    z=clamp(z,0,1);
+    if(!down){hx=cx=x;hy=cy=y;if(z<=.02)return;down=true;z0=z;return}
+    const X=hx,Y=hy,D=Math.hypot(x-X,y-Y),m=Math.max(1,Math.ceil(D/(w*.22)));
+    for(let j=1;j<=m;j++){
+     const f=j/m,zz=z0+(z-z0)*f;hx=X+(x-X)*f;hy=Y+(y-Y)*f;
+     /* 2 and 5: the hair is towed on a rope of length r, and the rope pays out as the hand rises */
+     const dx=hx-cx,dy=hy-cy,d=Math.hypot(dx,dy),r=lagOf(zz);
+     if(zz>.02&&d>r){ax=dx/d;ay=dy/d;cx+=ax*(d-r);cy+=ay*(d-r);
+      const n=k.x.length,g=n?Math.hypot(cx-k.x[n-1],cy-k.y[n-1]):1;
+      if(!n){k.x.push(cx-ax*g*1e-3);k.y.push(cy-ay*g*1e-3);k.nx.push(-ay);k.ny.push(ax);k.l.push(0);k.ww.push(0);k.S.push(0);k.tau.push(t);k.wet.push(0)}
+      if(g>w*.10)mark(zz,dt*Math.max(g/Math.max(D,1e-6),1/m),t);else open(zz,dt/m)}
+     else if(k.x.length)open(zz,dt/m);
+    }
+    z0=z;if(z<=.02)this.up();
+   },
+   /* the front of the hair is round, so a brush that stops leaves a round end */
+   up(){const n=k.x.length;if(n>2)for(let i=n-1,e=k.dist;i>=done;i--){const R=.75*k.ww[Math.max(done,n-3)],d=e-k.l[i]*w;if(d>=R)break;k.ww[i]*=Math.sqrt(Math.max(0,1-(1-d/R)**2))}
+    while(done<k.x.length)leave(done++);down=false}
+  };
+ }
+ /* 6: the clock of the hand along a path f(u), u 0..1. Slow in the bends, faster towards the end. Gives time -> u */
+ function clock(f,{gain=.5,bend=1/3,n=60}={}){
+  const p=[];for(let i=0;i<=n;i++)p.push(f(i/n));
+  const L=[];let sum=0;for(let i=1;i<=n;i++){const d=Math.hypot(p[i][0]-p[i-1][0],p[i][1]-p[i-1][1]);L.push(d);sum+=d}
+  const T=[0];let s=0;
+  for(let i=0;i<n;i++){
+   const a=p[Math.max(0,i-2)],b=p[i],c=p[Math.min(n,i+3)],A=Math.atan2(b[1]-a[1],b[0]-a[0]),C=Math.atan2(c[1]-b[1],c[0]-b[0]),turn=Math.abs(Math.atan2(Math.sin(C-A),Math.cos(C-A))),
+    span=(Math.hypot(b[0]-a[0],b[1]-a[1])+Math.hypot(c[0]-b[0],c[1]-b[1]))/2||1e-6,R=clamp(span/Math.max(turn,1e-3)/sum,.02,.6);
+   s+=L[i]/sum;T.push(T[i]+L[i]/((R/.6)**bend*(1-gain/2+gain*s)));
+  }
+  const E=T[n]||1;return t=>{t=clamp(t,0,1)*E;let i=1;while(i<n&&T[i]<t)i++;return(i-1+(t-T[i-1])/((T[i]-T[i-1])||1))/n};
+ }
+ /* how deep, over the time of the pull: lands, deepest a little past the middle, and comes away while still moving */
+ const press={
+  leaf:t=>ss(-.14,.62,t)*(1-ss(.50,1.06,t))*1.06,                       /* pointed at both ends: a leaf, a roof, a flick */
+  stop:t=>.20+.80*ss(-.02,.12,t)-.30*ss(.12,.30,t)+.24*ss(.80,.95,t), /* lands heavy, rests at the end: a post, a wall */
+  let_go:t=>(.25+.75*ss(-.02,.14,t)-.22*ss(.14,.34,t))*(1-ss(.62,1.,t)) /* lands heavy, leaves thin */
+ };
+ /* a planned pull: f is where the INK should go. The hand runs ahead of it and past its end, as a real one does.
+    enter: a heavy stroke does not start along its own line. The brush lands across it, at about 45 degrees, and turns in */
+ function pull(k,f,{w,td,shape='leaf',depth=1,gain=.5,enter=shape==='leaf'?0:.85,...o}){
+  const b=on(k,{w,...o}),g=clock(f,{gain}),P=typeof shape==='function'?shape:press[shape],H={...HAIR,...o.hair},e=f(1),q=f(.96),q1=Math.hypot(e[0]-q[0],e[1]-q[1])||1,a0=(()=>{const a=f(0),c=f(.05);return Math.atan2(c[1]-a[1],c[0]-a[0])-enter})(),back=enter?w*1.25:0,over=w*(H.lag+(shape==='stop'?.2:H.rise*.95));
+  let last=0,len=0;for(let i=1;i<=20;i++){const a=f((i-1)/20),c=f(i/20);len+=Math.hypot(c[0]-a[0],c[1]-a[1])}len=len||1;
+  return{b,k,done:false,
+   /* t: seconds since the brush came down */
+   to(t,tau=t){if(this.done)return;const N=Math.max(1,Math.ceil((t-last)*240));for(let i=1;i<=N;i++){const s=last+(t-last)*i/N,u=clamp(s/td,0,1),v=g(u),p=f(v),ex=over*ss(0,1,u)*v,en=back*(1-ss(0,1.6*w/len,v));
+     b.move(p[0]+(e[0]-q[0])/q1*ex-Math.cos(a0)*en,p[1]+(e[1]-q[1])/q1*ex-Math.sin(a0)*en,Math.max(depth*P(u),u<1?.03:0),(t-last)/N,tau)}
+    last=t;if(t>=td){b.up();this.done=true}}};
+ }
+ /* 9: how far the wet edge of point i has walked, age in seconds. The edge itself stays darkest; outside it the ink fades away */
+ const halo=(k,i,age)=>k.w*Math.min(Math.sqrt(HAIR.soak*Math.max(age,0)),1.9*Math.sqrt(k.wet[i]||0));
+ return{on,pull,clock,press,halo,HAIR};
+})();
+if(typeof module!=='undefined')module.exports=Brush;
+/* starling-dance.js — the dance of the starlings, as a module.
+
+   It draws nothing and makes no sound. It only decides where every bird is, which way it flies,
+   how it banks, and how dark it looks. You draw it.
+
+   USE
+     <script src="starling-dance.js"><\/script>            (or paste it above your own script)
+     const dance = StarlingDance.create({count: 14000});
+     each frame:  dance.step(dt);                         (dt in seconds)
+     then read:   dance.P[i*3], dance.P[i*3+1], dance.P[i*3+2]    position   (x right, y down, z away)
+                  dance.V[...]                                    velocity   (same units, per second)
+                  dance.ink[i]                                    0 pale .. 1 dark
+                  dance.roll[i]                                   bank, in radians
+
+   THE DANCE
+     Left alone it dances by itself. To lead it, call a gesture:
+       dance.turn()     dance.wave()     dance.blacken()  dance.dilute()   dance.flash()
+       dance.vacuole()  dance.cordon()   dance.split()    dance.merge()
+       dance.shape('sheet' | 'fold' | 'drop' | 'cone' | 'column' | 'bean' | 'ribbon' | 'ball')
+       dance.settle()   dance.rise()
+     Every gesture takes {strength: 0..1, x, y, z}: where in the flock it starts, -1..1 from its middle. Nothing in this dance
+     happens to all the birds at once. It starts somewhere and runs through them.
+
+     dance.auto    = true | false     does it choose the next gesture by itself
+     dance.tension = 0..1             0 a quiet evening, 1 a falcon in the sky
+     dance.bpm     = 0 | number       0 its own time; a number: gestures land on the beat
+     dance.on(f)                      f(name, options) on every gesture, also the ones it chose itself
+
+   WHERE THE NUMBERS COME FROM
+     [V] measured for this module on film of real flocks (17 clean shots, 301 seconds)
+     [B] Ballerini 2008   [A] Attanasi 2014, 2015   [H] Hemelrijk 2015, 2019   [S] Storms 2019
+     [C] Cavagna 2013     [P] Papadopoulou 2026     [~] chosen by eye, no source            */
+(function (root) {
+'use strict';
+
+const DANCE = {
+  speed: 10,            // m/s, how fast a starling flies. Flocks: 7 to 15                                [B]
+  length: 60,           // m, tip to tip of the resting sheet                                            [~]
+  thin: [1, 2.8, 5.6],  // thickness : width : length of a flock                                         [B]
+  rim: 3.5,             // 3 = even inside. Above 3 = denser at the border than in the middle            [B] the fact, [~] the amount
+
+  turnFront: 30,        // m/s, how fast a turn runs through the flock: 20 to 40                         [A]
+  turnRate: 1.7,        // rad/s, how sharply one bird turns                                             [~]
+  turnAngle: [1.7, 3.1],// rad, about 100 to 180 degrees                                                 [A][P]
+
+  waveFront: 13.4,      // m/s, how fast a dark band runs. Real ones: 3.7 to 25                          [H]
+  waveGap: 0.86,        // s between one band and the next                                               [S]
+  waveBands: [2, 4],    // bands in one wave. Mean 2.9, seen 1 to 6                                      [S][H]
+  rollOut: 0.25,        // s, a bird rolls onto its side                                                 [H]
+  rollBack: 0.30,       // s, and back. The next band rolls to the other side                            [H]
+  waveFade: 60,         // m, a band is weaker the further it gets from where it started                 [H] the fact, [~] the amount
+
+  darken: 2.5,          // s to grow dark                                                                [V]
+  pale: 2.75,           // s to grow pale again                                                          [V]
+  squeeze: 0.25,        // how much the flock shrinks as it darkens                                      [~] set so that dark/pale is as filmed
+  rebound: 0.10,        // and how much it then opens beyond where it was                                [P] the fact, [~] the amount
+
+  phrase: [4.6, 5.4, 7.75], // s from one dark moment to the next: a quarter, half, three quarters       [V]
+  sway: [3.8, 10],      // degrees/s the long axis turns in the picture: usual, fast                     [V]
+  morph: 2.4,           // s for one bird to pass from shape to shape                                    [V]
+  mingle: 3.5,          // s until half of a bird's ten nearest neighbours are others                    [C]
+  stay: 0.78,           // after a flash, the chance that the flock stays whole                          [S]
+
+  eye: 20,              // degrees, how far below the flock the viewer stands                            [~]
+  legible: 0.5          // 0 = a band shows only when physics lets you see it, 1 = always                [~]
+};
+
+/* What tends to follow what. Fold, drop, column, bean is the order seen on film [V]; dark before a wave,
+   split then merge, merge then pale, a thread that leads to a split are from [S][P]. The weights are [~]. */
+const NEXT = {
+  sheet:   {fold: 5, turn: 3, drop: 2, bean: 2, ribbon: 1, blacken: 2},
+  turn:    {dilute: 2, bean: 3, drop: 4, cone: 2, sheet: 1, fold: 3, blacken: 2, split: 1},
+  fold:    {drop: 4, cone: 3, column: 1, turn: 1},
+  drop:    {cone: 2, column: 3, turn: 2, blacken: 1},
+  cone:    {column: 3, drop: 2, turn: 2, ball: 1},
+  column:  {bean: 4, cordon: 2, turn: 2},
+  bean:    {sheet: 2, turn: 2, dilute: 2, ribbon: 1, drop: 2, ball: 1},
+  ribbon:  {sheet: 2, cordon: 2, turn: 2, bean: 2},
+  ball:    {dilute: 3, flash: 2, turn: 2},
+  blacken: {wave: 5, turn: 2, ball: 1, vacuole: 1},
+  wave:    {dilute: 3, turn: 3, flash: 1, wave: 1},
+  flash:   {sheet: 1},
+  vacuole: {turn: 2, dilute: 2, sheet: 1},
+  cordon:  {split: 3, merge: 2},
+  split:   {merge: 1},
+  merge:   {dilute: 3, turn: 1},
+  dilute:  {sheet: 2, turn: 2, blacken: 3, fold: 2, drop: 2},
+  rise:    {sheet: 1},
+  settle:  {}
+};
+/* how dark a flock grows while it closes into a shape */
+const DARK = {fold: 1.1, ball: 1, drop: .8, cone: .8, column: .9, bean: .6};
+const TENSE = {wave: 1, flash: 1, split: 1, cordon: 1, vacuole: 1, blacken: .6, ball: .6};
+
+/* The shapes. A bird has a place (a, b, c) inside a unit ball: a along, b up, c across. A shape says where that
+   place is now. Lengths are in half-flocks: 1 is half of DANCE.length. t only keeps them breathing. */
+const G = 9.81, smooth = x => x * x * (3 - 2 * x);
+const T1 = DANCE.thin[0] / DANCE.thin[2], T2 = DANCE.thin[1] / DANCE.thin[2];
+const SHAPES = {
+  /* thin, wide, lying in the air. From below a pale field, from its edge a dark line */
+  sheet(o, a, b, c, t) { o[0] = a; o[1] = b * T1 + .10 * Math.sin(a * 1.7 + t * .5); o[2] = c * T2 + .10 * Math.sin(a * 2.1 - t * .4); },
+  /* the sheet closes on itself like a hand: the lip of the fold is the darkest line there is */
+  fold(o, a, b, c, t) { const q = c * 2.0 + .35 * Math.sin(a * 1.5 + t * .4), r = .36 + .07 * b; o[0] = a * .72; o[1] = .16 - r * Math.cos(q) + .12 * a; o[2] = r * Math.sin(q); },
+  /* narrow and dense above, wide below */
+  drop(o, a, b, c, t) { const w = .44 * (1 - .52 * b); o[0] = a * w + .05 * Math.sin(b * 2 + t * .6); o[1] = b * .56; o[2] = c * w; },
+  /* wide above, running down to a point */
+  cone(o, a, b, c, t) { const w = .50 * (.42 + .58 * (b + 1) * .5) * 1.2; o[0] = a * w + .06 * (1 - b) * Math.sin(t * .7); o[1] = b * .62; o[2] = c * w; },
+  column(o, a, b, c, t) { o[0] = a * .22 + .11 * Math.sin(b * 1.9 + t * .7); o[1] = b * .92; o[2] = c * .24; },
+  bean(o, a, b, c, t) { const q = a * 1.25; o[0] = (.62 + .22 * b) * Math.sin(q); o[1] = .58 * (Math.cos(q) - .72) + .22 * b * Math.cos(q); o[2] = c * .28; },
+  ribbon(o, a, b, c, t) { const w = 1 - .35 * a; o[0] = a * 1.35; o[1] = .26 * Math.sin(a * 2.4 - t * .5) + b * .12 * w; o[2] = .32 * Math.cos(a * 1.8 - t * .4) + c * .26 * w; },
+  ball(o, a, b, c) { o[0] = a * .42; o[1] = b * .40; o[2] = c * .42; },
+  /* two bodies and a thread of a few birds between them */
+  cordon(o, a, b, c, t) { const s = a < 0 ? -1 : 1, m = Math.abs(a), k = Math.min(1, m / .13), n = Math.max(0, m - .13) / .87, r = .13 + .87 * smooth(Math.min(1, n * 2.4));
+    const x = s * (.40 * k + (n > 0 ? (n - .42) * .62 + .16 : 0)); o[0] = x * .80 + .09 * Math.sin(x * 4.6 + t * .6) + b * .10 * r; o[1] = -x * .86 + b * .30 * r; o[2] = c * .34 * r; },
+  /* two flocks */
+  twin(o, a, b, c, t) { const s = a < 0 ? -1 : 1, m = Math.abs(a) * 2 - 1, q = t * .35, u = Math.sqrt(Math.max(0, 1 - m * m) / Math.max(.02, 1 - a * a)); b *= u; c *= u; o[0] = s * .74 * Math.cos(q * .5) + m * .36; o[1] = s * .20 * Math.sin(q) + b * .27; o[2] = s * .34 * Math.sin(q * .5 + .6) + c * .33; },
+  /* down to the roost: they pour out of the sky through a neck */
+  funnel(o, a, b, c, t) { const h = (b + 1) * .5, w = .05 + .60 * h * h, q = 2.6 * (1 - h) + t * .9, x = a * w, z = c * w; o[0] = x * Math.cos(q) - z * Math.sin(q); o[1] = -.95 + 1.35 * h; o[2] = x * Math.sin(q) + z * Math.cos(q); }
+};
+
+/* a gesture is not yet a dark moment, some pass unseen: this makes the dark moments come as often as on film */
+const PACE = .74, PI = Math.PI, clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const swing = x => x <= 0 ? 0 : x >= 1 ? 1 : .5 - .5 * Math.cos(PI * x), hump = x => x <= 0 || x >= 1 ? 0 : .5 - .5 * Math.cos(2 * PI * x);
+const maker = seed => { let s = seed >>> 0; return () => { s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; };
+
+function create(opt = {}) {
+  const N = opt.count || 6000, D = Object.assign({}, DANCE, opt.dance), rnd = maker(opt.seed || 7), F = n => new Float32Array(n);
+  const half = D.length / 2, size = opt.size || 1, unit = size / half, down = opt.yDown === false ? 1 : -1;
+  const follow = opt.follow === undefined ? .8 : opt.follow, home = opt.home || .5 * D.length;
+  const P = opt.P || F(N * 3), V = opt.V || F(N * 3), ink = opt.ink || F(N), roll = F(N);
+
+  /* inside, everything is in metres and seconds, y up */
+  const p = F(N * 3), w = F(N * 3), push = F(N * 3), S0 = F(N * 3), dr = F(N * 3), from = F(N * 3), late = F(N), keep = F(N), side = new Int8Array(N), far = F(N), jit = F(N);
+  for (let i = 0; i < N; i++) {
+    const z = rnd() * 2 - 1, q = rnd() * 2 * PI, r = rnd() ** (1 / D.rim), s = Math.sqrt(1 - z * z), j = i * 3;
+    S0[j] = r * s * Math.cos(q); S0[j + 1] = r * z; S0[j + 2] = r * s * Math.sin(q);
+    for (let k = 0; k < 3; k++) dr[j + k] = rnd() * 2 - 1;
+    keep[i] = .85 + .5 * rnd(); side[i] = S0[j] < 0 ? -1 : 1; jit[i] = rnd() * 2 - 1;
+  }
+  const o3 = [0, 0, 0], volume = 4 / 3 * PI * half ** 3 * T1 * T2, gap = Math.max(.38, .62 * (volume / N) ** (1 / 3));
+
+  let t = 0, cx = 0, cy = 0, cz = 0, mx = 0, my = 0, mz = 0, camX = 0, camY = 0, camZ = 0;
+  let to = 'sheet', born = -99, blend = D.morph, parted = false, down_ = 0;
+  let psi = .3, tilt = .1, lean = .5, swayT = 0, swayTo = .3, tiltTo = .1, leanTo = .5;
+  const yaw = [0, 0], POOL = Array.from({length: 7}, () => ({on: 0, d: F(N)}));
+  const ears = [], me = {count: N, P, V, ink, roll, auto: opt.auto !== false, tension: opt.tension === undefined ? .25 : opt.tension, bpm: opt.bpm || 0, dance: D, last: 'sheet', time: 0};
+  let next = 3, beats = 0, frame = 0;
+
+  const place = (name, i) => { const j = i * 3; SHAPES[name](o3, S0[j], S0[j + 1], S0[j + 2], t); };
+  for (let i = 0; i < N; i++) { place('sheet', i); const j = i * 3; from[j] = p[j] = o3[0] * half; from[j + 1] = p[j + 1] = o3[1] * half; from[j + 2] = p[j + 2] = o3[2] * half; }
+
+  /* ---- where a gesture starts ---- */
+  /* a turn starts at one of the two far tips of the flock [A]. Other gestures: at the place given, or somewhere on the rim */
+  function origin(o, tip) {
+    if (o && (o.x !== undefined || o.y !== undefined || o.z !== undefined)) return [cx + clamp(o.x || 0, -1, 1) * half, cy + down * clamp(o.y || 0, -1, 1) * half, cz + clamp(o.z || 0, -1, 1) * half];
+    let xx = 0, yy = 0, zz = 0, xy = 0, xz = 0, yz = 0;
+    for (let i = 0; i < N; i += 7) { const j = i * 3, a = p[j] - cx, b = p[j + 1] - cy, c = p[j + 2] - cz; xx += a * a; yy += b * b; zz += c * c; xy += a * b; xz += a * c; yz += b * c; }
+    let a = 1, b = .1, c = .2; for (let k = 0; k < 12; k++) { const x = xx * a + xy * b + xz * c, y = xy * a + yy * b + yz * c, z = xz * a + yz * b + zz * c, l = Math.hypot(x, y, z) || 1; a = x / l; b = y / l; c = z / l; }
+    if (!tip) { const q = rnd() * 2 * PI; a = Math.cos(q); b = .5 * Math.sin(q); c = .5 * (rnd() - .5); }
+    const s = rnd() < .5 ? -1 : 1; let best = -1e9, k = 0; for (let i = 0; i < N; i += 3) { const j = i * 3, d = ((p[j] - cx) * a + (p[j + 1] - cy) * b + (p[j + 2] - cz) * c) * s; if (d > best) { best = d; k = j; } }
+    return [p[k], p[k + 1], p[k + 2]];
+  }
+  function event(kind, o, front, tip, more) {
+    let e = POOL.find(q => !q.on); if (!e) e = POOL.reduce((a, b) => a.t0 < b.t0 ? a : b);
+    const [x, y, z] = origin(o, tip); let far_ = 0;
+    for (let i = 0; i < N; i++) { const j = i * 3, d = Math.hypot(p[j] - x, p[j + 1] - y, p[j + 2] - z); e.d[i] = d / front; if (e.d[i] > far_) far_ = e.d[i]; }
+    Object.assign(e, {on: 1, kind, t0: t, s: o && o.strength !== undefined ? clamp(o.strength, 0, 1.5) : 1, x, y, z, front, reach: far_, two: 0, cx0: cx, cy0: cy, cz0: cz}, more); return e;
+  }
+  const tell = (name, o) => { me.last = name; for (const f of ears) f(name, o || {}); };
+
+  function morph(name, o, front) {
+    for (let i = 0; i < N; i++) { const j = i * 3; want(i); from[j] = o3[0]; from[j + 1] = o3[1]; from[j + 2] = o3[2]; }
+    const [x, y, z] = origin(o, true); for (let i = 0; i < N; i++) { const j = i * 3; far[i] = Math.hypot(p[j] - x, p[j + 1] - y, p[j + 2] - z) / (front || D.turnFront); }
+    to = name; born = t; blend = D.morph;
+  }
+  /* the place of bird i in the shape of now, metres from the middle, before the shape is turned to the viewer */
+  function want(i) {
+    const k = smooth(clamp((t - born - far[i]) / blend, 0, 1)), j = i * 3; if (k < 1) { place(to, i); o3[0] = from[j] + (o3[0] * half - from[j]) * k; o3[1] = from[j + 1] + (o3[1] * half - from[j + 1]) * k; o3[2] = from[j + 2] + (o3[2] * half - from[j + 2]) * k; }
+    else { place(to, i); o3[0] *= half; o3[1] *= half; o3[2] *= half; }
+  }
+
+  /* ---- the gestures ---- */
+  /* one bird turns, then the bird beside it. All fly the same curve, each in its own place, so the flock is squeezed as it turns and opens after */
+  me.turn = o => {
+    o = o || {}; const back = Math.atan2(-cz * 1.5, -cx), y = yaw[0], span = D.turnAngle[0] + (D.turnAngle[1] - D.turnAngle[0]) * rnd();
+    let q = ((back + (rnd() - .5) * .9 - y) % (2 * PI) + 3 * PI) % (2 * PI) - PI; if (Math.abs(q) < D.turnAngle[0]) q = (q < 0 ? -1 : 1) * span; if (o.angle) q = o.angle * PI / 180;
+    event('turn', o, D.turnFront, true, {a: q, len: Math.abs(q) / D.turnRate}); yaw[0] += q; yaw[1] += q; tell('turn', o); return me;
+  };
+  /* nothing moves closer: each bird only rolls onto its side and back, and shows the whole of its wings for a moment. The band is an eye's band */
+  me.wave = o => { o = o || {}; const n = o.bands || D.waveBands[0] + Math.floor(rnd() * (D.waveBands[1] - D.waveBands[0] + 1)); event('wave', o, D.waveFront, false, {n, len: (n - 1) * D.waveGap + D.rollOut + D.rollBack}); tell('wave', o); return me; };
+  me.blacken = o => { event('dark', o, D.turnFront, false, {len: D.darken + D.pale + 1}); tell('blacken', o); return me; };
+  me.dilute = o => { event('pale', o, D.turnFront, false, {len: 7}); tell('dilute', o); return me; };
+  /* away from one point, all at once and fast, and then back */
+  me.flash = o => { event('flash', o, 40, false, {len: 3.2}); tell('flash', o); return me; };
+  /* a hole that opens inside, travels, and closes */
+  me.vacuole = o => { event('hole', o || {x: .25 * (rnd() - .5), y: 0}, 200, false, {len: 4.5}); tell('vacuole', o); return me; };
+  me.shape = (name, o) => { if (!SHAPES[name]) throw Error('no shape ' + name); morph(name, o); if (DARK[name]) event('dark', o, D.turnFront, true, {len: D.darken + D.pale + 1, s: DARK[name] * (o && o.strength !== undefined ? o.strength : 1)}); parted = name === 'twin'; tell(name, o); return me; };
+  me.cordon = o => { morph('cordon', o, 22); tell('cordon', o); return me; };
+  /* the turn did not reach everybody, or started from two sides: each half follows its own */
+  me.split = o => { const q = 1.3; event('turn', o, D.turnFront, true, {a: q, len: q / D.turnRate, two: 1}); yaw[0] -= q; yaw[1] += q; morph('twin', o, 22); parted = true; tell('split', o); return me; };
+  me.merge = o => { const q = (yaw[1] - yaw[0]) / 2; if (parted && q) { event('turn', o, D.turnFront, true, {a: -q, len: Math.max(.5, Math.abs(q) / D.turnRate), two: 1}); yaw[0] += q; yaw[1] -= q; } parted = false; morph('sheet', o, 22); event('dark', o, D.turnFront, false, {len: 7, s: .6}); tell('merge', o); return me; };
+  me.settle = o => { morph('funnel', o, 16); down_ = 1; tell('settle', o); return me; };
+  me.rise = o => { morph('sheet', o, 16); down_ = 0; tell('rise', o); return me; };
+  me.do = (name, o) => { if (me[name] && NEXT[name]) return me[name](o); return me.shape(name, o); };
+  me.on = f => { ears.push(f); return me; };
+
+  /* ---- the one who chooses, when nobody leads ---- */
+  function choose() {
+    if (down_) return; const k = me.last, T = me.tension; if (k === 'flash') return me.do(rnd() < D.stay ? 'turn' : 'split');
+    const W = Object.entries(NEXT[k] || NEXT.sheet).map(([n, v]) => [n, v * (TENSE[n] ? (1 - TENSE[n]) + TENSE[n] * (.15 + 2.6 * T) : 1)]); if (T > .5 && k !== 'split' && k !== 'cordon') W.push(['flash', (T - .5) * 4], ['wave', (T - .5) * 4]);
+    if (Math.hypot(cx, cz) > home * 1.4 && k !== 'turn' && k !== 'split' && k !== 'cordon') return me.turn();
+    let r = rnd() * W.reduce((a, q) => a + q[1], 0); for (const [n, v] of W) if ((r -= v) <= 0) return me.do(n); me.turn();
+  }
+  function wait() { const [a, b, c] = D.phrase, r = rnd(); let s = r < .5 ? a - .9 + (b - a + .9) * r * 2 : b + (c - b + .8) * (r - .5) * 2; s *= PACE - .4 * me.tension; return s; }
+
+  /* ---- keep a wing's width: birds are never closer than about 0.4 m [B] ---- */
+  const HB = 1 << 15, head = new Int32Array(HB).fill(-1), nxt = new Int32Array(N), key = (a, b, c) => (a * 73856093 ^ b * 19349663 ^ c * 83492791) & HB - 1;
+  function apart(part) {
+    if (!part) { head.fill(-1); for (let i = 0; i < N; i++) { const j = i * 3, h = key(Math.floor(p[j] / gap), Math.floor(p[j + 1] / gap), Math.floor(p[j + 2] / gap)); nxt[i] = head[h]; head[h] = i; } }
+    for (let i = part; i < N; i += 4) { const j = i * 3, x = p[j], y = p[j + 1], z = p[j + 2], a = Math.floor(x / gap), b = Math.floor(y / gap), c = Math.floor(z / gap); let px = 0, py = 0, pz = 0, n = 0;
+      for (let u = -1; u < 2; u++) for (let v = -1; v < 2; v++) for (let q = -1; q < 2; q++) for (let k = head[key(a + u, b + v, c + q)]; k >= 0 && n < 10; k = nxt[k]) if (k !== i) { const m = k * 3, dx = x - p[m], dy = y - p[m + 1], dz = z - p[m + 2], d = dx * dx + dy * dy + dz * dz; if (d < gap * gap && d > 1e-9) { const l = Math.sqrt(d), f = (gap - l) / l; px += dx * f; py += dy * f; pz += dz * f; n++; } }
+      push[j] = px * 2.2; push[j + 1] = py * 2.2; push[j + 2] = pz * 2.2; }
+  }
+
+  /* ---- one moment ---- */
+  /* on film the whole flock takes this long; a single bird is quicker, since the gesture still has to cross the flock */
+  const grow = Math.max(.6, D.darken - half / D.turnFront), ease = Math.max(.6, D.pale - .5 * half / D.turnFront);
+  const mingle = 0.0175 * 3.5 / D.mingle, sinE = Math.sin(D.eye * PI / 180), cosE = Math.cos(D.eye * PI / 180);
+  function tick(dt) {
+    t += dt; me.time = t; frame++;
+    if (me.bpm > 0) beats += dt * me.bpm / 60;
+    if (me.auto && t >= next) { if (me.bpm > 0) { if (Math.floor(beats) !== Math.floor(beats - dt * me.bpm / 60)) { choose(); next = t + wait() - 30 / me.bpm; } } else { choose(); next = t + wait(); } }
+    /* the whole body slowly shows another side of itself: most of the light and dark comes from this alone */
+    if (t > swayT) { swayT = t + 4 + 5 * rnd(); swayTo = (rnd() * 2 - 1) * 1.05; tiltTo = (rnd() * 2 - 1) * .55; leanTo = rnd() * 1.15 + .1; }
+    const rate = D.sway[1] * PI / 180 * 1.05; psi += clamp((swayTo - psi) * .5, -rate, rate) * dt; tilt += clamp((tiltTo - tilt) * .35, -rate * .6, rate * .6) * dt; lean += clamp((leanTo - lean) * .5, -rate, rate) * dt;
+    /* they never leave the roost: past a certain distance the whole flock bends its way home */
+    if (Math.sqrt(cx * cx + cz * cz) > home * .6) { let q = ((Math.atan2(-cz, -cx) - yaw[0]) % (2 * PI) + 3 * PI) % (2 * PI) - PI; q = clamp(q, -.45, .45) * dt; yaw[0] += q; yaw[1] += q; }
+    const cp = Math.cos(psi), sp = Math.sin(psi), ct = Math.cos(tilt), st = Math.sin(tilt), cl = Math.cos(lean), sl = Math.sin(lean), v0 = D.speed, live = POOL.filter(e => e.on), soft = Math.min(1, dt * 5), rollK = 1 - Math.exp(-dt * 16);
+    apart(frame % 4); let sx = 0, sy = 0, sz = 0, ux = 0, uy = 0, uz = 0;
+    for (let i = 0; i < N; i++) {
+      const j = i * 3, two = side[i] > 0 ? 1 : 0; let ya = yaw[two] + .10 * jit[i] * Math.sin(t * .9 + jit[i] * 40), om = 0, ro = 0, sc = 1, dk = 0, ex = 0, ey = 0, ez = 0, drop = 0;
+      for (let q = 0; q < live.length; q++) {
+        const e = live[q], a = t - e.t0 - e.d[i];
+        if (e.kind === 'turn') { const an = e.two ? (two ? e.a : -e.a) : e.a, x = a / e.len; ya -= an * (1 - swing(x)); if (x > 0 && x < 1) om += an / e.len * PI / 2 * Math.sin(PI * x);
+          if (a > 0) { const g = hump(a / (2 * grow) + .12) , h = hump((a - grow * 1.5) / (2 * ease)); sc += e.s * (D.rebound * h - D.squeeze * .8 * (a < grow * 1.76 ? g : 0)); drop -= e.s * .05 * half * hump(a / 3); } continue; }
+        if (a <= 0 || a > e.len) continue;
+        if (e.kind === 'wave') { const f = e.s * Math.exp(-e.d[i] * e.front / D.waveFade), n = Math.floor(a / D.waveGap), b = a - n * D.waveGap; if (n < e.n && b < D.rollOut + D.rollBack) ro += (n & 1 ? -1 : 1) * 1.45 * f * (b < D.rollOut ? swing(b / D.rollOut) : 1 - swing((b - D.rollOut) / D.rollBack)); }
+        else if (e.kind === 'dark') { const x = a < grow ? smooth(a / grow) : 1 - smooth(clamp((a - grow) / ease, 0, 1)); sc += e.s * (-D.squeeze * x + D.rebound * hump((a - grow - ease * .5) / (ease * .5 + 2))); dk += .30 * e.s * x; }
+        else if (e.kind === 'pale') { const x = hump(a / e.len); sc += e.s * .24 * x; }
+        else if (e.kind === 'flash') { const dx = p[j] - (e.x + cx - e.cx0), dy = p[j + 1] - (e.y + cy - e.cy0), dz = p[j + 2] - (e.z + cz - e.cz0), l = Math.sqrt(dx * dx + dy * dy + dz * dz) + .5, f = e.s * Math.exp(-((e.d[i] * 40 / (half * .75)) ** 2)) * half * .62 * (a < .45 ? smooth(a / .45) : 1 - smooth((a - .45) / (e.len - .45))); ex += dx / l * f; ey += dy / l * f; ez += dz / l * f; if (a < .6) ro += 1.2 * e.s * hump(a / .6) * f / (half * .4); }
+        else if (e.kind === 'hole') { const g = hump(a / e.len), R = e.s * half * .34 * g, hx = e.x - e.cx0 + cx + half * .18 * (a / e.len - .5), hy = e.y - e.cy0 + cy, hz = e.z - e.cz0 + cz, dx = p[j] - hx, dy = p[j + 1] - hy, dz = p[j + 2] - hz, l = Math.sqrt(dx * dx + dy * dy) + .01; if (l < R * 1.8) { const f = Math.max(0, R - l * .55); ex += dx / l * f; ey += dy / l * f; } }
+      }
+      /* a bird wanders inside the flock, mostly sideways, and changes places with its neighbours [C] */
+      const qx = S0[j], qy = S0[j + 1], qz = S0[j + 2]; let nx = qx + dr[j] * mingle * dt, ny = qy + dr[j + 1] * mingle * .7 * dt, nz = qz + dr[j + 2] * mingle * dt; const l2 = nx * nx + ny * ny + nz * nz;
+      if (l2 > 1) { const k = (dr[j] * nx + dr[j + 1] * ny + dr[j + 2] * nz) / l2; if (k > 0) { dr[j] -= 2 * k * nx; dr[j + 1] -= 2 * k * ny; dr[j + 2] -= 2 * k * nz; } const l = Math.sqrt(l2); nx /= l; ny /= l; nz /= l; }
+      /* with a flock in two, nobody changes sides */
+      if (parted && nx * qx < 0) { nx = qx; dr[j] = -dr[j]; } S0[j] = nx; S0[j + 1] = ny; S0[j + 2] = nz; side[i] = nx < 0 ? -1 : 1;
+
+      want(i); let X = o3[0] * sc, Y = o3[1] * sc, Z = o3[2] * sc; const X1 = X * cp - Z * sp, Z1 = X * sp + Z * cp; X = X1 * ct - Y * st; Y = X1 * st + Y * ct; Z = Z1; const Y1 = Y * cl + Z * sl; Z = Z * cl - Y * sl; Y = Y1;
+      const x = p[j], y = p[j + 1], z = p[j + 2], k = 1.25 * keep[i];
+      let ax = (cx + X + ex - x) * k + push[j] + .55 * Math.sin(y * .11 + t * 1.1 + z * .06), ay = (cy * .75 + Y + ey + drop - y) * k + push[j + 1] + .45 * Math.sin(x * .10 - t * .9), az = (cz + Z + ez - z) * k + push[j + 2] + .5 * Math.cos(x * .09 + t * .8);
+      const m = Math.sqrt(ax * ax + ay * ay + az * az), lim = v0 * 1.1; if (m > lim) { ax *= lim / m; ay *= lim / m; az *= lim / m; }
+      w[j] += (ax - w[j]) * soft; w[j + 1] += (ay - w[j + 1]) * soft; w[j + 2] += (az - w[j + 2]) * soft;
+      const hx = Math.cos(ya), hz = Math.sin(ya), go = down_ ? .35 : 1, vx = hx * v0 * go + w[j], vy = w[j + 1], vz = hz * v0 * go + w[j + 2];
+      p[j] = x + vx * dt; p[j + 1] = y + vy * dt; p[j + 2] = z + vz * dt; sx += p[j]; sy += p[j + 1]; sz += p[j + 2]; ux += vx; uy += vy; uz += vz;
+      /* it banks into the turn as anything that flies must, and then you see its wings */
+      roll[i] += (Math.atan(v0 * om / G) + ro - roll[i]) * rollK; const s = Math.sin(roll[i]), seen = Math.max(Math.abs(Math.cos(roll[i]) * sinE - s * hx * cosE), D.legible * Math.abs(s) * 1.4), I = clamp((seen - sinE) / (1 - sinE), 0, 1) * .85 + dk + clamp((1 - sc) * .5, -.1, .2);
+      ink[i] = clamp(I, 0, 1); V[j] = vx - mx * follow; V[j + 1] = vy; V[j + 2] = vz - mz * follow;
+    }
+    cx = sx / N; cy = sy / N; cz = sz / N; mx = ux / N; my = uy / N; mz = uz / N;
+    /* the viewer's head follows the flock, a little late and not all the way */
+    const h = 1 - Math.exp(-dt * 1.6); camX += (cx * follow - camX) * h; camY += (cy * .5 - camY) * h; camZ += (cz * Math.max(follow, .8) - camZ) * h;
+    for (const e of live) if (t - e.t0 > e.len + e.reach + (e.kind === 'turn' ? 7 : 0)) e.on = 0;
+  }
+  me.step = dt => {
+    dt = Math.min(dt, .1); const n = Math.max(1, Math.ceil(dt / .034)); for (let k = 0; k < n; k++) tick(dt / n);
+    for (let j = 0; j < N * 3; j += 3) { P[j] = (p[j] - camX) * unit; P[j + 1] = (p[j + 1] - camY) * unit * down; P[j + 2] = (p[j + 2] - camZ) * unit; V[j] *= unit; V[j + 1] *= unit * down; V[j + 2] *= unit; }
+    return me;
+  };
+  /* for tests: the flock in metres */
+  me.metres = p; me.centre = () => [cx, cy, cz]; me.yaw = yaw; me.gap = gap;
+  return me;
+}
+
+const API = {create, DANCE, NEXT, SHAPES: Object.keys(SHAPES), GESTURES: ['turn', 'wave', 'blacken', 'dilute', 'flash', 'vacuole', 'cordon', 'split', 'merge', 'settle', 'rise']};
+root.StarlingDance = API; if (typeof module !== 'undefined' && module.exports) module.exports = API;
+})(typeof globalThis !== 'undefined' ? globalThis : this);
 /* ================= one flock, which is the wave ================= */
 const F=n=>new Float32Array(n),N=calm?7000:14000,P=F(N*3),V=F(N*3),press_=F(N),rr=F(N),hh=F(N),an=F(N),om=F(N),lag=F(N),uu=F(N),TAB=257,tab=F(TAB),HI=[...Array(260)].map(()=>({t:0,y:F(TAB)}));let hAt=0;
 for(let i=0;i<N;i++){rr[i]=Math.sqrt(Math.random());hh[i]=Math.random()*2-1;an[i]=Math.random()*TAU;om[i]=.4+Math.random()*.35;lag[i]=.55+Math.random()**2*1.4;uu[i]=Math.random()*2-1;P[i*3]=rr[i]*Math.cos(an[i]);P[i*3+1]=hh[i]*.3;P[i*3+2]=rr[i]*Math.sin(an[i])}
 const EX=24000,SZ=F(N),act=F(NK),actW=F(NK),actL=F(NK),actS=F(NK),actB=F(NK).fill(.4),playing=[],CYC=[...Array(NK)].map((_,i)=>isB(i)?3.1+(DEG[i]-10)*.36:.55+DEG[i]*.19),M={x:0,y:-.08,shape:0,surf:0,kick:0,tear:0,fl:0,boom:0,e:0,live:1};let waves=[],time=0,flapT=0,calmDown=0,heat=0,quietTill=0;
 let view=0,W=0,H=0,mapH=0,S=200,span=1.6,PW=4096,PH=640,neg=false,wash=true,yaw=0,yawOff=0,look0=null;
-function ripple(i,s){onset(i,s);const h=clamp(rank(i)/14.5,0,1);waves.push({x:E.x,r:0,s:s*(.7+.5*VELO[i]),w:mix(.34,.10,h),v:mix(1.9,4.2,h),up:mix(1.6,3.4,h)});if(waves.length>14)waves.shift()}
-function hit(k,v){if(k==='k')M.kick=v;if(k==='s')M.tear=v;if(k==='h')M.fl=v;if(k==='c')E.clap=Math.max(E.clap,v);const b=padEl[k];b.classList.add('hit');clearTimeout(b.t);b.t=setTimeout(()=>b.classList.remove('hit'),90)}
+/* every note is one dark band of rolling wings. It starts at the brush and runs through the flock as fast as real ones do, 13 to 25 m/s: low notes slow and wide, high ones quick and narrow */
+function ripple(i,s){onset(i,s);const h=clamp(rank(i)/14.5,0,1),ms=performance.now(),v=VELO[i];waves.push({x:E.x,y:E.y+M.y,r:0,s:s*(.55+.55*v),w:mix(.26,.11,h),v:mix(13.4,25,h)*1.22/30*1.25});if(waves.length>14)waves.shift();if(ms-noteAt>1400)accent('wave',.5+.6*v,{bands:1+Math.round(v*2)});noteAt=ms}
+function hit(k,v){if(k==='k')M.kick=v;if(k==='s'){M.tear=v;tearTo=Math.random()*2-1}if(k==='h')M.fl=v;if(k==='c')E.clap=Math.max(E.clap,v);if(v>.2){if(k==='k')accent('blacken',.9*v);if(k==='s')accent('flash',.55*v);if(k==='h')accent('wave',.7*v,{bands:1});if(k==='c')accent('vacuole',v)}const b=padEl[k];b.classList.add('hit');clearTimeout(b.t);b.t=setTimeout(()=>b.classList.remove('hit'),90)}
 const wireX=t=>(t/LEN*2-1)*Math.min(span,view?1.75:9)*.94,wireY=k=>1.085+k*.018;
-const CELLS=40*16*16,head=new Int32Array(CELLS+1),cell=new Int32Array(N),ord=new Int32Array(N);
-/* the dance of the starlings. When nothing is played the flock goes from figure to figure, in time with the tempo, and each change runs through it from one end to the other */
-const FIG=[0,1,4,2,0,3,1,4],fg=[0,0,0];let dance=0;
-function figure(k,i,a,b,c,t){
- const u=uu[i];
- if(k===0){fg[0]=a*1.3+.36*Math.sin(c*2.1+t*.8);fg[1]=b*.3+.4*Math.sin(a*1.9-t*1.05)+.2*Math.sin(c*2.8+t*1.4);fg[2]=c*.95+.3*Math.sin(a*2.3+t*.6)}                      /* a sheet that rolls */
- else if(k===1){const r=(.13+.10*Math.sin(u*2.7+t*.9))*(1.15-u*u*.8),q=an[i]*2+u*3.2;fg[0]=u*2.05;fg[1]=.46*Math.sin(u*2.3-t*1.15)+r*rr[i]*1.5*Math.cos(q);fg[2]=.5*Math.cos(u*1.9-t*.8)+r*rr[i]*2.6*Math.sin(q)}   /* a ribbon that twists */
- else if(k===2){const s=i&1?1:-1,q=t*.55;fg[0]=s*(.95*Math.cos(q))+a*.62;fg[1]=s*.30*Math.sin(q*1.4)+b*.34+.20*Math.sin(a*2.6+t*1.2*s);fg[2]=s*.7*Math.sin(q)+c*.6}             /* two that circle each other */
- else if(k===3){const h=hh[i],r=.12+.95*((h+1)*.5)**1.7,q=an[i]*1.5+h*2.4+t*.5;fg[0]=r*(.72+.28*rr[i])*Math.cos(q)+.3*Math.sin(t*.6+h*1.8);fg[1]=.10-h*.60;fg[2]=r*(.72+.28*rr[i])*Math.sin(q)}   /* a funnel */
- else{const q=u*1.55;fg[0]=1.65*Math.sin(q)+.10*a;fg[1]=.62*Math.cos(q*1.25+.5*Math.sin(t*.45))-.30+b*(.09+.17*(1-u*u));fg[2]=.55*c+.4*Math.sin(u*2+t*.7)}                 /* a bow that bends */
+/* ================= who leads the dance =================
+   36-dance.js knows how starlings fly: a turn that starts with one bird and runs through the flock, dark bands of rolling wings, a flock that closes and grows dark, a thread that breaks in two. It is left exactly as it came.
+   Here the music leads it. Nobody plays: it dances by itself, on the beat. Somebody plays: the kind of music chooses the body of the flock, and every accent is a gesture that starts where the brush is */
+const DANCER=StarlingDance.create({count:N,size:1.22,seed:Math.random()*1e9|0}),DPOS=DANCER.P,QVEL=DANCER.V,WINGS=DANCER.ink,OX=F(N),OY=F(N),AR=F(N),TAKES={turn:9,wave:5,blacken:7,dilute:8,flash:5,vacuole:5,split:9,merge:9};
+const HIT=[0,0,0];let tearTo=.3,form='sheet',formAt=-9,beatNo=0,dbeat=0,playedAt=-1e9,turnAt=0,noteAt=-1e9,busyTill=[],ownBeat=0;
+DANCER.on(n=>busyTill.push(DANCER.time+(TAKES[n]||7)));
+/* the dance can follow seven gestures at once. Accents may use five of them, so that one never cuts off another */
+const roomFor=()=>(busyTill=busyTill.filter(t=>t>DANCER.time)).length<5,atBrush=v=>({strength:clamp(v,0,1.4),x:clamp((E.x-M.x)/1.3,-1,1),y:clamp(E.y,-.6,.6)});
+const accent=(name,v,more)=>{if(roomFor())DANCER[name]({...atBrush(v),...more})};
+function takeBody(w){
+ if(w===form)return;if(form==='twin'&&w!=='twin'){DANCER.merge();form='sheet';return}
+ form=w;if(w==='twin')DANCER.split();else if(w==='cordon')DANCER.cordon();else DANCER.shape(w,{strength:w==='ball'?1.2:1});if(w==='ribbon'&&roomFor())DANCER.dilute();
+}
+function leadDance(dt,ms){
+ const plays=M.shape>.3;if(plays)playedAt=ms;const alone=ms-playedAt>2600&&!due;
+ if(alone&&!DANCER.auto){takeBody('sheet');DANCER.auto=form==='sheet'}else if(!alone&&DANCER.auto){DANCER.auto=false;form=DANCER.last==='split'?'twin':DANCER.last}
+ DANCER.tension=clamp(.18+.09*E.dens+.35*M.e*M.shape+.5*E.peak,0,1);
+ /* a player cannot wait as long as the evening sky can: while somebody plays, the shapes pass in half the time, and a turn runs at the top of what was measured */
+ DANCER.dance.morph=alone?2.4:1.2;DANCER.dance.turnFront=alone?30:40;
+ const b=Math.floor(dbeat);if(b===beatNo)return;beatNo=b;if(alone)return;
+ const w=due&&E.peak>.12?'ball':!plays?null:E.swirl>.45?'funnel':E.many>1.4?'twin':E.many>.5?'cordon':E.heavy>.42&&E.leg>.25?'drop':E.reg>.58&&E.leg>.3?'ribbon':E.stac>.4?'sheet':E.leg>.45?'bean':null;
+ if(w&&(b-formAt>=2||w==='ball')&&w!==form){formAt=b;takeBody(w)}
+ if((E.swirl>.4||E.peak>.3||M.e>.55)&&b-turnAt>=(E.peak>.3?4:8)&&roomFor()){turnAt=b;DANCER.turn({strength:.8})}
 }
 function step(dt,ms){
  while(presses.length&&ms-presses[0]>2000)presses.shift();
@@ -204,47 +618,42 @@ function step(dt,ms){
  const rate=presses.length/2,load=rate/6+openMean()*.3+L.wires.reduce((n,w)=>n+w.ev.length,0)/90+clamp((bpm()-110)/70,0,1)*.15;heat=clamp(heat+(load-1)*dt*.6,0,1);if(heat>=1){quietTill=ms+4500;heat=0}calmDown+=((ms<quietTill?1:0)-calmDown)*Math.min(1,dt*(ms<quietTill?1.6:.7));
  let sum=0;for(let i=0;i<NK;i++){const a=held[i]||auto[i]?1:0,e=playing[i];if(a&&!held[i]&&e){const q=pathAt(e,Math.min(e.dur,(ms-e.hit)/60000*bpm()));actL[i]=q[0];actS[i]=q[1]}act[i]+=(a-act[i])*Math.min(1,dt*(a?9:1.7/(1+5*actS[i])));sum+=act[i]}
  for(const[k,d]of[['kick',6],['tear',4],['fl',8],['boom',1.6]])M[k]*=Math.exp(-dt*d);M.e+=(clamp(level*7,0,1.1)-M.e)*Math.min(1,dt*3);
- M.surf+=((L.wires.length||PASS.length?1:0)-M.surf)*Math.min(1,dt*1.5);M.live+=((Object.keys(live).length?1:.74)-M.live)*Math.min(1,dt*3);dance+=dt*(calm?.05:.105)*bpm()/90;M.shape+=(clamp(sum*1.6,0,1)*(1-.5*calmDown)-M.shape)*Math.min(1,dt*(sum>.3?6:.24));ear(dt,ms);flapT+=dt*(.8+M.e*.6+2.6*M.fl+.7*(E.reg-.5)*M.shape+1.1*E.peak+.5*E.swirl);
- dt*=(.60+.34*M.e+.30*clamp(E.dens/6,0,1)-.16*E.heavy+.45*E.peak)*clamp(bpm()/95,.75,1.45)*(calm?.5:1);time+=dt;const t=time;
+ M.surf+=((L.wires.length||PASS.length?1:0)-M.surf)*Math.min(1,dt*1.5);M.live+=((Object.keys(live).length?1:.74)-M.live)*Math.min(1,dt*3);M.shape+=(clamp(sum*1.6,0,1)*(1-.5*calmDown)-M.shape)*Math.min(1,dt*(sum>.3?6:.24));ear(dt,ms);flapT+=dt*(.8+M.e*.6+2.6*M.fl+.7*(E.reg-.5)*M.shape+1.1*E.peak+.5*E.swirl);
+ const real=dt;leadDance(dt,ms);dt*=clamp(.72+.28*bpm()/95,.8,1.3)*(calm?.5:1)*(1+.25*E.peak);time+=dt;const t=time;
+ /* its beat is the beat of the loop */
+ {ownBeat+=real*bpm()/60;const want=ac?B():ownBeat;dbeat+=Math.round(want-dbeat);const d=Math.min(dt,.1);DANCER.bpm=clamp((want-dbeat)*60/d,.4*bpm(),2.5*bpm());dbeat+=d*DANCER.bpm/60;DANCER.step(d)}
  /* the sum of all the notes that sound now, exactly as a speaker would add them */
  const ph=t*.42;for(let k=0;k<TAB;k++){const x=k/(TAB-1)*2-1;let y=0;for(let i=0;i<NK;i++)if(act[i]>.02){const c=CYC[i]*2**(actL[i]*.13)/(1+1.5*actS[i]);y+=act[i]*(1+.12*actS[i])*curve(actW[i],x*c*(view?2.2:1)*.5-ph*(1+c*.12))/(1+c*.13);if(actB[i]>.42)y+=act[i]*(actB[i]-.4)*.2*Math.sin(x*c*21+ph*9)};tab[k]=1.1*Math.tanh(y/Math.max(1,Math.sqrt(sum)*.92)/1.1)}
  span=view?mix(1.5,7.6,smooth(clamp(M.shape*.75+L.wires.length*.06,0,1))):Math.max(1.05,W/S*.455);
- const ty=-.1-(K.lift-.5)*.3+.05*Math.sin(t*.5)-.17*M.surf,tx=(1-M.shape)*Math.min(.5,span*.3)*Math.sin(t*.31);M.x+=(tx-M.x)*Math.min(1,dt*1.4);M.y+=(ty-M.y)*Math.min(1,dt*2);
+ const ty=-.1-(K.lift-.5)*.3+.05*Math.sin(t*.5)-.25*M.surf;M.y+=(ty-M.y)*Math.min(1,dt*2);
  /* delay: some of the starlings fly the wave as it was one, two and three echoes ago */
  {const h=HI[hAt=(hAt+1)%HI.length];h.t=ms;h.y.set(tab)}const EC=[tab,1,2,3].map((e,j)=>{if(!j)return tab;const want=ms-j*45000/bpm();let k=hAt;for(let q=0;q<HI.length-1;q++){const n=(k+HI.length-1)%HI.length;if(HI[k].t<=want||!HI[n].t||HI[n].t>HI[k].t)break;k=n}return HI[k].y}),dl=K.delay*.6;
- const m=M.shape*.94,amp=.52*(1-.2*M.surf)*(1+M.kick*.22)*(1-.35*calmDown),thick=.045+.12*K.reverb+.05*M.kick,roll=.36*Math.sin(t*.23)*(1-m),cr=Math.cos(roll),sr=Math.sin(roll),sz=.50+.62*clamp(Math.max(E.act,E.after)+.25*M.e,0,1),spin=.8+.7*M.e+3.6*Math.max(E.swirl,E.peak),near=.30+.42*E.leg,tone_=(.05+.36*E.leg*(1-.55*E.heavy))*(1-.35*calmDown)/(1+.8*E.many),body=(1+2.6*E.heavy*(1-.6*E.stac)-.45*E.reg)*(1.25-.6*E.bite)/(1+.95*E.many),drawn=.66*E.heavy*(1-.7*Math.min(1,E.many)),clump=Math.min(.95,E.stac*1.25)*(1-E.leg),press0=M.kick*(.10+.16*D.k),turn_=Math.max(E.swirl*.85,E.peak);let tw=0;for(const v of VOICE)tw+=v.w;
- for(const v of waves){v.r+=dt*v.v;v.s*=Math.exp(-dt*1.5)}waves=waves.filter(v=>v.s>.04);
- head.fill(0);for(let i=0;i<N;i++){const j=i*3,a=clamp((P[j]/span*1.05+1)*20|0,0,39),b=clamp((P[j+1]+1.6)*5|0,0,15),c=clamp((P[j+2]+1.6)*5|0,0,15);head[(cell[i]=(a*16+b)*16+c)+1]++}for(let k=0;k<CELLS;k++)head[k+1]+=head[k];for(let i=N-1;i>=0;i--)ord[--head[cell[i]+1]]=i;
- const al=Math.min(1,dt*2.4),st=Math.min(1,dt*4.6),nw=waves.length;
- for(let s=0;s<N;s++){
-  const i=ord[s],j=i*3,x=P[j],y=P[j+1],z=P[j+2];let vx=V[j],vy=V[j+1],vz=V[j+2];
+ /* the body comes from the dance. The music is laid on it: the melody is the height they fly at, the sum of the waves bends them, and each note of a chord carries its own strand */
+ const m=M.shape*.94,sz=.64+.46*clamp(Math.max(E.act,E.after)+.25*M.e,0,1),sx=sz*mix(1,clamp(span/1.5,1,5),m),sy=sz*mix(.92,.62,m),near=.34+.42*E.leg,tone_=(.06+.34*E.leg*(1-.45*E.heavy))*(1-.35*calmDown)/(1+.8*E.many),e1=1-Math.exp(-dt*5.5);let tw=0;for(const v of VOICE)tw+=v.w;
+ M.x+=(E.x*.42*m+(1-m)*Math.min(.3,span*.2)*Math.sin(t*.13)-M.x)*Math.min(1,dt*1.1);
+ for(const v of waves){v.r+=dt*v.v;v.s*=Math.exp(-dt*.62)}waves=waves.filter(v=>v.s>.05);const nw=waves.length;
+ [M.kick,M.tear,E.clap].forEach((v,k)=>HIT[k]+=(v-HIT[k])*Math.min(1,dt*(v>HIT[k]?26:9)));const near_=clamp(E.x,M.x-.45,M.x+.45),shine=M.fl>.05?Math.floor(ms/45):0;
+ for(let i=0;i<N;i++){
+  const j=i*3,x=P[j],y=P[j+1],z=P[j+2];
   /* still far away: it only waits beyond the edge of the paper */
-  if(unseen(i)){const q=Math.min(1,dt*1.5),k=.55*lag[i],X=view?x*.98:(uu[i]>0?1:-1)*(span*1.12+.55+.5*rr[i]),Y=view?-2:-.75+hh[i]*.45;V[j]+=((X-x)*k-vx)*q;V[j+1]+=((Y-y)*k-vy)*q;V[j+2]+=(-z*k-vz)*q;P[j]+=V[j]*dt;P[j+1]+=V[j+1]*dt;P[j+2]+=V[j+2]*dt;press_[i]=0;continue}
-  an[i]+=om[i]*spin*dt;const ca=Math.cos(an[i]),sa=Math.sin(an[i]),a=rr[i]*ca,c=rr[i]*sa,b=hh[i]*Math.sqrt(1.02-rr[i]*rr[i]);
-  /* silence: a murmuration. Sound: the same birds, strung along the wave */
-  const dp=dance-.34*uu[i]-.12*lag[i],di=Math.floor(dp),df=smooth(clamp((dp-di-.55)/.45,0,1));figure(FIG[((di%8)+8)%8],i,a,b,c,t);let X=fg[0],Y=fg[1],Z=fg[2];if(df>.001){figure(FIG[(((di+1)%8)+8)%8],i,a,b,c,t);X=mix(X,fg[0],df);Y=mix(Y,fg[1],df);Z=mix(Z,fg[2],df)}X*=sz;Y*=sz;Z*=sz;
+  if(unseen(i)){const q=Math.min(1,dt*1.5),k=.55*lag[i],X=view?x*.98:(uu[i]>0?1:-1)*(span*1.12+.55+.5*rr[i]),Y=view?-2:-.75+hh[i]*.45;V[j]+=((X-x)*k-V[j])*q;V[j+1]+=((Y-y)*k-V[j+1])*q;V[j+2]+=(-z*k-V[j+2])*q;P[j]+=V[j]*dt;P[j+1]+=V[j+1]*dt;P[j+2]+=V[j+2]*dt;press_[i]=0;AR[i]=0;continue}
+  /* the edge of a real flock is never clean: it bulges, and a few always fly outside it */
+  const e_=1+.30*Math.abs(uu[i])**9,X=DPOS[j]*sx*e_+M.x+.075*sz*Math.sin(DPOS[j+1]*3.3+DPOS[j+2]*2+t*.7),Y=DPOS[j+1]*sy*e_+M.y+.065*sz*Math.sin(DPOS[j]*3.9-t*.6+DPOS[j+2]*2.6),Z=DPOS[j+2]*sz;let ox=0,oy=0;
   if(m>.005){
-   const u=clamp(uu[i]+.035*ca,-1,1),q=(u+1)*.5*(TAB-1),k=Math.min(TAB-2,q|0),f=q-k,ec=(i*.618034)%1<dl?1+i%3:0,tb=EC[ec],w=mix(tb[k],tb[k+1],f)*(1-.13*ec),ends=view?1:1-.55*u*u*u*u,line=mix(PRO[k],PRO[k+1],f)-ec*.10*K.delay,xs=u*span*(1-drawn)+E.x*drawn,d=(xs-E.x)/near,g=Math.exp(-d*d);
-   /* the strand of this bird: one note of the chord */
+   const u=clamp(X/span,-1,1),q=(u+1)*.5*(TAB-1),k=Math.min(TAB-2,q|0),f=q-k,ec=(i*.618034)%1<dl?1+i%3:0,tb=EC[ec],w=mix(tb[k],tb[k+1],f)*(1-.13*ec),line=mix(PRO[k],PRO[k+1],f)-ec*.10*K.delay,d=(X-E.x)/near,g=Math.exp(-d*d);
    let yk=line;if(tw>.05){let r=STR[i]*tw,v=VOICE[0];for(const o of VOICE){v=o;if((r-=o.w)<=0)break}yk=v.at}
-   const spread=(b*1.3+c*.35)*thick*body*(1-.17*ec)*(1+.7*Math.sin(u*3+t))*(1+.35*g*E.loud);
-   const G=Math.max(g*.95,Math.min(1,E.many)*.96);let tx=xs+(E.x-xs)*g*.30,ty=line+(yk-line)*G-w*tone_*ends+spread;
-   /* short notes: the ribbon breaks into separate clouds, and the one over the brush is thrown up by every note */
-   if(clump>.03){const cw=span*2/7,cc=Math.round((xs-E.x)/cw)*cw+E.x,o=(xs-cc)/cw;tx=mix(tx,cc+a*cw*.27,clump);ty=mix(ty,line+b*.17+c*.05+.10*Math.sin(cc*3+t*.7),clump);if(Math.abs(cc-E.x)<.01)ty-=.62*E.on*clump}
-   X+=(tx-X)*m;Y+=(ty-Y)*m;Z+=(c*.42*(1+.5*E.reg)*(1-.6*clump)/(1+.6*E.many)+.18*Math.sin(u*4+t*.8)-Z)*m;
+   const G=Math.max(g*.9,Math.min(1,E.many)*.85);ox=(E.x-X)*g*.22*m;oy=(line*.85+(yk-line)*G-w*tone_*(view?1:1-.55*u*u*u*u)-.40*E.on*E.stac*g)*m;
   }
-  /* wound into a ball by fast playing, and all of them together in the last turn before the fall */
-  if(turn_>.02){const j_=smooth(clamp((turn_*1.35-STR[i])/.35,0,1));if(j_>0){const R=mix(.40,.62,E.peak),q=an[i]+hh[i]*1.7,cx=E.x*mix(.75,.35,E.peak),cy=mix(E.y*.6-.06,-.16,E.peak);X+=(cx+R*(.35+.65*rr[i])*Math.cos(q)*(1+.35*hh[i])-X)*j_;Y+=(cy+hh[i]*R*.62+.06*Math.sin(q*2+t*2)-Y)*j_;Z+=(R*(.35+.65*rr[i])*Math.sin(q)-Z)*j_}}
-  if(press0>.004){Y+=press0*(1.3-Math.abs(uu[i]));X*=1-.5*press0}
-  if(M.tear>.03)Y+=(hh[i]>0?1:-1)*M.tear*.20;
-  if(E.clap>.03)X+=(uu[i]>0?1:-1)*E.clap*.34;
-  const Xr=X*cr-Y*sr+M.x*(1-m),Yr=X*sr+Y*cr+M.y,k=(2.5+2.6*m+1.4*turn_+2.6*clump)*lag[i]*(1-.75*Math.min(1,M.boom));
-  let dx=(Xr-x)*k+.17*Math.sin(3.1*y+t*1.9+z),dy=(Yr-y)*k+.14*Math.sin(2.7*x-t*1.6),dz=(Z-z)*k+.14*Math.cos(2.9*x+t*1.3);
-  if(M.boom>.03){const ex=x-M.x,ey=y-M.y,d=Math.hypot(ex*.5,ey,z)+.1,f=M.boom*1.5/(d*d+.4);dx+=ex/d*f*.6;dy+=ey/d*f;dz+=z/d*f}
-  let nx=0,ny=0,nz=0,cn=0;for(let q=1;q<3;q++)for(let g=-1;g<2;g+=2){const u=s+q*g;if(u<0||u>=N)continue;const h=ord[u]*3,ex=x-P[h],ey=y-P[h+1],ez=z-P[h+2],d=ex*ex+ey*ey+ez*ez;if(d>.09)continue;nx+=V[h];ny+=V[h+1];nz+=V[h+2];cn++;if(d<.0016){dx+=ex*18;dy+=ey*18;dz+=ez*18}}
-  vx+=(dx-vx)*st;vy+=(dy-vy)*st;vz+=(dz-vz)*st;if(cn){const g=al*(1-.45*m)*(1-.7*Math.max(clump*m,Math.min(1,E.many)*.8));vx+=(nx/cn-vx)*g;vy+=(ny/cn-vy)*g;vz+=(nz/cn-vz)*g}
-  press_[i]*=1-Math.min(1,dt*2.4);for(let q=0;q<nw;q++){const v=waves[q],e=Math.abs(Math.abs(x-v.x)-v.r);if(e<v.w){const f=(1-e/v.w)*v.s;if(f>press_[i])press_[i]=f;vy-=f*v.up*(1-.75*E.leg)*dt*3}}
-  V[j]=vx;V[j+1]=vy;V[j+2]=vz;P[j]=x+vx*dt;P[j+1]=y+vy*dt;P[j+2]=z+vz*dt;
+  /* the drums do not wait for anything. The kick strikes the flock together and it darkens, the snare tears it along a line that is never straight, the clap opens a gap in it, the hat glitters in the wings */
+  let hx=0,hy=0;
+  if(HIT[0]>.01){const k=HIT[0]*(.7+.5*D.k),a=X-near_;hx-=a*k*.30;hy+=k*(.17-.55*(Y-M.y))*(.55+.45*Math.exp(-a*a))}
+  if(HIT[1]>.01){const c=DPOS[j+1]+.42*DPOS[j]*tearTo+.13*Math.sin(X*4.1+tearTo*9)+.06*Math.sin(X*9.7)+.05*uu[i];hy+=Math.tanh(c*14)*HIT[1]*.27*Math.exp(-Math.abs(c)*1.6)*(.45+.55*Math.exp(-(((X-near_)*1.1)**2)))}
+  if(HIT[2]>.01){const a=X-near_+.10*Math.sin(Y*5+tearTo*5)+.05*uu[i],b=Y-M.y;hx+=Math.tanh(a*9)*HIT[2]*.36*Math.exp(-a*a*2.0-b*b*1.2);hy+=b*HIT[2]*.5*Math.exp(-a*a*4)}
+  const r=1-(1-e1)**lag[i],dx=(ox-OX[i])*r,dy=(oy-OY[i])*r;OX[i]+=dx;OY[i]+=dy;
+  /* one that comes from far away joins slowly, and then belongs */
+  if(AR[i]<1){AR[i]=Math.min(1,AR[i]+dt*.55*lag[i]);const k=smooth(AR[i]),c=1-Math.exp(-dt*(.7+13*k*k*k));V[j]=(X+OX[i]+hx-x)*c/Math.max(dt,1e-3);V[j+1]=(Y+OY[i]+hy-y)*c/Math.max(dt,1e-3);V[j+2]=0;P[j]=x+(X+OX[i]+hx-x)*c;P[j+1]=y+(Y+OY[i]+hy-y)*c;P[j+2]=z+(Z-z)*c}
+  else{const n=.6/Math.max(dt,1e-3);V[j]=QVEL[j]*sx+dx*n;V[j+1]=QVEL[j+1]*sy+dy*n;V[j+2]=QVEL[j+2]*sz;P[j]=X+OX[i]+hx;P[j+1]=Y+OY[i]+hy;P[j+2]=Z}
+  let pr=press_[i]*(1-Math.min(1,dt*3.4));for(let q=0;q<nw;q++){const v=waves[q],a=P[j]-v.x,b=(P[j+1]-v.y)*1.3,e=Math.abs(Math.sqrt(a*a+b*b)-v.r);if(e<v.w){const f=(1-e/v.w)*v.s;if(f>pr)pr=f}}if(HIT[0]>.02)pr=Math.max(pr,HIT[0]*.75);if(shine&&((i*7919+shine*104729)%97)<30)pr=Math.max(pr,M.fl*1.1);press_[i]=pr;
  }
 }
 const BN=96,EN=73,bc=F(BN),bm=F(BN),bq=F(BN),eX=F(EN),eY=F(EN),eH=F(EN);let eSet=false;
@@ -338,9 +747,9 @@ else{
  if(f.x<0.){vec2 c=vec2(p.x,(p.y-.5)*2.);float r=length(c);vec2 n=c/max(r,.001);float e=1.-r-.08*vn(n*1.3+vec2(9.+f.w,3.))-.035*vn(n*5.+vec2(8.,f.w*1.7));float a=smoothstep(-.01,.03,e)*(.42+.60*fb(c*2.6+3.+f.w*.35)+.24*exp(-e*14.))*smoothstep(.02,.42,g+.10+.3*fb(q*.09));o=vec4(sun*(1.-.18*exp(-e*12.)),a*f.y*gain);return;}
  discard;}`);
  /* the wires */
- const perch=prog(`layout(location=0)in vec2 q;layout(location=1)in vec4 at;layout(location=2)in vec4 inf;uniform vec2 res;out vec2 p;flat out vec4 f;flat out float sz;void main(){p=q;f=inf;sz=at.z;vec2 v=at.xy+(inf.x<.5?vec2(q.x*at.z,q.y*4.*at.w):q*vec2(at.z*inf.w,at.z));gl_Position=vec4(v.x/res.x*2.-1.,1.-v.y/res.y*2.,0,1);}`,
+ const perch=prog(`layout(location=0)in vec2 q;layout(location=1)in vec4 at;layout(location=2)in vec4 inf;uniform vec2 res;out vec2 p;flat out vec4 f;flat out float sz;void main(){p=q;f=inf;sz=at.z;vec2 v=at.xy+(inf.x<.5?vec2(q.x*at.z,q.y*10.*at.w):q*vec2(at.z*inf.w,at.z));gl_Position=vec4(v.x/res.x*2.-1.,1.-v.y/res.y*2.,0,1);}`,
  `in vec2 p;flat in vec4 f;flat in float sz;uniform vec3 light,dark,paper;uniform float gain;out vec4 o;${grain}
- void main(){float g=tooth(),q=gl_FragCoord.x/px,b=vn(vec2(q*.02,gl_FragCoord.y/px*.9)),hw=mix(.5,2.3,f.z)*px,y=abs(p.y)*4.*px;float a=smoothstep(hw+.7*px,hw-.5*px,y)*f.y*smoothstep(.18,.6,g*.5+b*.5+.25*f.z);o=vec4(dark,a*gain);}`);
+ void main(){float g=tooth(),q=gl_FragCoord.x/px,b=vn(vec2(q*.013,3.)),y=p.y*10.*px,w=mix(1.1,3.4,f.z)*px,a=exp(-y*y/(w*w))*f.y*(.45+.55*smoothstep(.25,.75,g*.35+b*.65));o=vec4(dark,a*gain);}`);
  const roomP=prog(tri,`uniform vec2 res;uniform float yaw,flat_,lift,fov;uniform sampler2D pic;uniform vec3 paper,floor_;out vec4 o;
  vec2 wall(vec2 p,vec2 d,out float t){vec2 a=(sign(d)-p)/d;t=min(a.x,a.y);vec2 h=p+d*t;return vec2(a.y<a.x?(d.y>0.?.25+(h.x+1.)*.125:.75+(1.-h.x)*.125):(d.x>0.?.5+(1.-h.y)*.125:(h.y+1.)*.125),a.y<a.x?1.-abs(h.x):1.-abs(h.y));}
  void main(){vec2 fc=gl_FragCoord.xy;if(flat_>.5){float w=res.x*.96,h=w*.15625,y=(fc.y-(res.y-h)*.5)/h,x=(fc.x-res.x*.02)/w;if(y<0.||y>1.||x<0.||x>1.){o=vec4(paper*.62,1);return;}float e=fract(x*4.),g=min(e,1.-e)*w/4.;o=vec4(texture(pic,vec2(x,y)).rgb*(g<2.?.7:1.),1);return;}
@@ -350,40 +759,45 @@ else{
  o=vec4(k,1);}`);
  const tex=gl.createTexture(),fbo=gl.createFramebuffer();gl.bindTexture(gl.TEXTURE_2D,tex);gl.texStorage2D(gl.TEXTURE_2D,8,gl.RGBA8,PW,PH);for(const[k,v]of[[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE],[gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR]])gl.texParameteri(gl.TEXTURE_2D,k,v);gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,tex,0);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
  /* one stroke of the brush, as a ribbon that follows the hand. The hairs run its whole length, one side of the brush carries more ink than the other, it is wet where it came down and shows bare paper where it runs dry */
- const brush=prog(`layout(location=0)in vec2 q;layout(location=1)in vec4 ab;layout(location=2)in vec4 nn;layout(location=3)in vec4 f;layout(location=4)in vec4 t;layout(location=5)in vec4 pu;layout(location=6)in float fl;uniform vec2 res;out float s,v,l,fd,pl;flat out vec4 T;flat out float FL;void main(){float k=q.x*.5+.5;v=q.y*1.45;l=mix(f.x,f.y,k);s=mix(f.z,f.w,k);fd=mix(pu.x,pu.y,k);pl=mix(pu.z,pu.w,k);T=t;FL=fl;vec2 p=mix(ab.xy,ab.zw,k)+mix(nn.xy,nn.zw,k)*v;gl_Position=vec4(p.x/res.x*2.-1.,1.-p.y/res.y*2.,0,1);}`,
- `in float s,v,l,fd,pl;flat in vec4 T;flat in float FL;uniform vec3 light,dark;uniform float gain,mist;out vec4 o;${grain}
+ const brush=prog(`layout(location=0)in vec2 q;layout(location=1)in vec4 ab;layout(location=2)in vec4 nn;layout(location=3)in vec4 f;layout(location=4)in vec4 t;layout(location=5)in vec4 pu;layout(location=6)in float fl;layout(location=7)in vec2 so;uniform vec2 res;out float s,v,l,fd,pl,hl;flat out vec4 T;flat out float FL;void main(){float k=q.x*.5+.5;hl=min(2.2,mix(so.x,so.y,k));v=q.y*(1.12+hl);l=mix(f.x,f.y,k);s=mix(f.z,f.w,k);fd=mix(pu.x,pu.y,k);pl=mix(pu.z,pu.w,k);T=t;FL=fl;vec2 p=mix(ab.xy,ab.zw,k)+mix(nn.xy,nn.zw,k)*v;gl_Position=vec4(p.x/res.x*2.-1.,1.-p.y/res.y*2.,0,1);}`,
+ `in float s,v,l,fd,pl,hl;flat in vec4 T;flat in float FL;uniform vec3 light,dark;uniform float gain,mist;out vec4 o;${grain}
  void main(){float sd=T.x,g=tooth(),wet=T.w+.4*(1.-fd);vec2 U=vec2(0.,FL);
  float hr=.5*vn(vec2(v*11.+sd*23.,l*.05))+.5*vn(vec2(v*31.+sd*41.,l*.09)),b=.5*vn(vec2(v*6.+sd*31.,l*.07))+.5*vn(vec2(v*17.+sd*17.,l*.16)),e=1.02-abs(v)-.12*vn(vec2(l*.55,sd+sign(v)*3.))-.09*pow(vn(vec2(l*2.3,sd+sign(v)*7.)),2.)-.10*(1.-b)*s;
  float av=abs(v),h0=U.y>=10.?sqrt(max(0.,1.-v*v)):1.-v*v,h1=1.-av,h2_=.5-.5*v,h3=.35+.65*step(.3,av),nc=floor(U.y/10.),wv=U.y-nc*10.,am=nc>0.?.70:.38,flt=step(5.,wv),top=U.y<0.||flt>0.?1.:am*(wv<1.?mix(h0,h1,wv):wv<2.?mix(h1,h2_,wv-1.):mix(h2_,h3,wv-2.));
  float a=smoothstep(0.,.07+.30*mist+.16*wet,e)*(U.y<0.?1.:smoothstep(0.,.10+.25*mist,l-(flt>0.?0.:am)+top*(1.-flt)-.10*vn(vec2(v*4.,sd)))),dr=mix(.46,1.,T.z)*smoothstep(-.1,1.,s)*(U.y>=10.?.95:1.);
- a*=smoothstep(dr-.30,dr+.06,b*.35+hr*.42+g*.23+.10);if(U.y>=0.)a*=1.-smoothstep(nc>0.?.60:.56,1.01,s+.48*(b-.5));
- if(nc>0.&&s<.86){vec2 c=vec2((v*.5+.5)*nc,(l-(flt>0.?.45:.95))/(2.6/nc)),i=floor(c),r=abs(c-i-.5)+.05*(vec2(b,hr)-.5);if(c.y>0.&&i.x>=0.&&i.x<nc&&fract(i.x*.618+i.y*.377+sd*.731)<.03+.17*T.z)a*=1.-.80*smoothstep(.34,.18,r.x)*smoothstep(.38,.20,r.y);}a*=smoothstep(0.,.5,fd*1.5-.55*hr-.45*g*(1.-fd));
- float ink=T.y*(.55+.95*hr)*(.20+.44*exp(-s*2.6)+.66*pow(.5-.5*v*(fract(sd*3.7)>.5?1.:-1.),1.3)*mix(.6,1.3,b)+.16*exp(-max(e,0.)*11.)+.25*wet+.45*pl);
- float halo=smoothstep(1.45,.75,abs(v))*vn(vec2(l*.4,v*2.+sd))*(.05+.22*mist+.10*wet)*fd*T.y;
- ink=clamp(ink,0.,1.);float al=a*mix(.30,1.,ink)*min(1.,T.y*1.6)*.80;o=vec4(mix(light,dark,ink),max(al,halo*.6)*gain);}`),rd=F(21*16000);
+ float sof=U.y<0.?0.:1.;a*=mix(smoothstep(dr-.30,dr+.06,b*.35+hr*.42+g*.23+.10),smoothstep(dr-.62,dr+.20,b*.50+hr*.20+g*.22+.12),sof);if(U.y>=0.)a*=1.-smoothstep(nc>0.?.60:.56,1.01,s+.48*(b-.5));
+ if(nc>0.&&s<.86){vec2 c=vec2((v*.5+.5)*nc,(l-(flt>0.?.45:.95))/(2.6/nc)),i=floor(c),r=abs(c-i-.5)+.05*(vec2(b,hr)-.5);if(c.y>0.&&i.x>=0.&&i.x<nc&&fract(i.x*.618+i.y*.377+sd*.731)<.03+.17*T.z)a*=1.-.80*smoothstep(.34,.18,r.x)*smoothstep(.38,.20,r.y);}
+ /* the brush is loaded on one side only: one edge of what stands can be seen, the other melts into the paper, and all of it is gone before the ground */
+ float ld=.5-.5*v*(fract(sd*3.7)>.5?1.:-1.),lit=smoothstep(.12,1.02,ld+.30*(b-.5))*(1.-smoothstep(.05,.72,s+.30*(b-.5)))+.10*exp(-l*2.2)*step(0.,U.y);a*=mix(1.,lit,sof);
+ a*=smoothstep(0.,.5,fd*1.5-.55*hr-.45*g*(1.-fd));
+ float ink=T.y*mix(.55+.95*hr,.86+.34*hr,sof)*(.20+.44*exp(-s*2.6)+.66*pow(.5-.5*v*(fract(sd*3.7)>.5?1.:-1.),1.3)*mix(.6,1.3,b)+.16*exp(-max(e,0.)*11.)+.25*wet+.45*pl);
+ /* the ink that has walked out of the line: a pale skirt with an uneven edge, that ends where its water did */
+ float ho=clamp((abs(v)-.86)/(.10+hl),0.,1.),halo=(1.-smoothstep(.35,1.,ho+.55*(vn(vec2(l*1.3,sd+sign(v)*5.))-.5)))*(.13+.15*mist)*smoothstep(0.,.25,hl)*fd*min(1.,T.y*1.3)*(1.-smoothstep(.15,.75,s))*mix(1.,.55*ld,sof);
+ ink=clamp(ink,0.,1.);float al=a*mix(.30,1.,ink)*min(1.,T.y*mix(1.6,2.3,sof))*.80;o=vec4(mix(light,dark,ink),max(al,halo*.6)*gain);}`),rd=F(23*26000);
  const quad=new Float32Array([-1,-1,1,-1,1,1,-1,-1,1,1,-1,1]),data=F((N+EX)*10),pd=F(8*4000),cd=F(12*900),none=gl.createVertexArray(),sb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,sb);gl.bufferData(gl.ARRAY_BUFFER,quad,gl.STATIC_DRAW);
- const inst=(arr,stride,parts)=>{const vao=gl.createVertexArray(),b=gl.createBuffer();gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,sb);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,arr.byteLength,gl.DYNAMIC_DRAW);parts.forEach(([l,n,o])=>{gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,n,gl.FLOAT,false,stride,o);gl.vertexAttribDivisor(l,1)});return{vao,b}},fv=inst(data,40,[[1,3,0],[2,3,12],[3,4,24]]),dv=inst(pd,32,[[1,4,0],[2,4,16]]),tv=inst(cd,48,[[1,4,0],[2,4,16],[3,4,32]]),rv=inst(rd,84,[[1,4,0],[2,4,16],[3,4,32],[4,4,48],[5,4,64],[6,1,80]]);
+ const inst=(arr,stride,parts)=>{const vao=gl.createVertexArray(),b=gl.createBuffer();gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,sb);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,arr.byteLength,gl.DYNAMIC_DRAW);parts.forEach(([l,n,o])=>{gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,n,gl.FLOAT,false,stride,o);gl.vertexAttribDivisor(l,1)});return{vao,b}},fv=inst(data,40,[[1,3,0],[2,3,12],[3,4,24]]),dv=inst(pd,32,[[1,4,0],[2,4,16]]),tv=inst(cd,48,[[1,4,0],[2,4,16],[3,4,32]]),rv=inst(rd,92,[[1,4,0],[2,4,16],[3,4,32],[4,4,48],[5,4,64],[6,1,80],[7,2,84]]);
  for(let i=0;i<N;i++){const z=Math.random();data[i*10+8]=Math.random()*6;SZ[i]=z>.997?3.4:z>.975?2.1:.72+Math.random()**2*.75}
  draw=(dt,ms)=>{
   const c=neg?NEG:TONE,v=view>0,r=cv.width/W,w=v?PW:cv.width,h=v?PH:cv.height,X=v?PW*.375:cv.width/2,Y=v?PH*.5:(H-mapH)/2*r,sc=v?PH*.4:S*r,pxs=v?PH/760:Math.max(1,r*.9),al=wash?1:1-Math.exp(-dt*(15.500-10.500*K.reverb)),u0=p=>{gl.useProgram(p.p);for(const k of['paper','light','dark'])if(p.u[k])gl.uniform3fv(p.u[k],c[k]);if(p.u.floor_)gl.uniform3fv(p.u.floor_,c.floor);if(p.u.px)gl.uniform1f(p.u.px,pxs);if(p.u.res)gl.uniform2f(p.u.res,w,h);return p.u};
   gl.bindFramebuffer(gl.FRAMEBUFFER,v?fbo:null);gl.viewport(0,0,w,h);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.bindVertexArray(none);let u=u0(sheet);gl.uniform1f(u.al,al);gl.uniform1f(u.ph,h);gl.uniform2f(u.dim,w,h);gale(dt);gl.uniform1f(u.tm,wind);gl.uniform1f(u.en,Math.min(1,M.e));gl.drawArrays(gl.TRIANGLES,0,3);wash=false;const gain=Math.min(1,al*2.1);
-  for(let i=0,o=0,j=0;i<N;i++,o+=10,j+=3){data[o]=P[j];data[o+1]=P[j+1];data[o+2]=P[j+2];data[o+3]=V[j];data[o+4]=V[j+1];data[o+5]=V[j+2];data[o+6]=press_[i];data[o+9]=SZ[i];const u=clamp((P[j]-eX[0])/(eX[EN-1]-eX[0]||1),0,1)*(EN-1)|0,v=clamp((P[j+1]-eY[u])/(eH[u]+.03),-1,1);data[o+7]=clamp(.5+.42*v-.12*P[j+2]+.20*E.heavy*M.shape-.10*E.reg*M.shape,0,1);if(E.heavy>.01)data[o+9]*=1+.30*E.heavy*M.shape}
+  for(let i=0,o=0,j=0;i<N;i++,o+=10,j+=3){data[o]=P[j];data[o+1]=P[j+1];data[o+2]=P[j+2];data[o+3]=V[j];data[o+4]=V[j+1];data[o+5]=V[j+2];data[o+6]=Math.min(1.3,press_[i]+.75*WINGS[i]);data[o+9]=SZ[i];const u=clamp((P[j]-eX[0])/(eX[EN-1]-eX[0]||1),0,1)*(EN-1)|0,v=clamp((P[j+1]-eY[u])/(eH[u]+.03),-1,1);data[o+7]=clamp(.42+.34*v-.12*P[j+2]+.62*WINGS[i]+.18*E.heavy*M.shape-.10*E.reg*M.shape,0,1);if(E.heavy>.01)data[o+9]*=1+.30*E.heavy*M.shape}
   const extra=marks(data,N*10,ms);
   outline(dt);
   {const n=city(cd,X,Y,sc,ms,dt,v?3.4:cv.width/2/sc,rd);gl.bindVertexArray(tv.vao);gl.bindBuffer(gl.ARRAY_BUFFER,tv.b);gl.bufferSubData(gl.ARRAY_BUFFER,0,cd,0,n*12);const t=u0(town);gl.uniform1f(t.gain,gain);gl.uniform1f(t.mist,K.reverb);gl.uniform1f(t.tm,calm?0:ms/1000);gl.uniform3fv(t.sun,c.sun);gl.drawArraysInstanced(gl.TRIANGLES,0,6,n);
-   if(ribs){gl.bindVertexArray(rv.vao);gl.bindBuffer(gl.ARRAY_BUFFER,rv.b);gl.bufferSubData(gl.ARRAY_BUFFER,0,rd,0,ribs*21);const b=u0(brush);gl.uniform1f(b.gain,gain);gl.uniform1f(b.mist,K.reverb);gl.drawArraysInstanced(gl.TRIANGLES,0,6,ribs)}}
+   if(ribs){gl.bindVertexArray(rv.vao);gl.bindBuffer(gl.ARRAY_BUFFER,rv.b);gl.bufferSubData(gl.ARRAY_BUFFER,0,rd,0,ribs*23);const b=u0(brush);gl.uniform1f(b.gain,gain);gl.uniform1f(b.mist,K.reverb);gl.drawArraysInstanced(gl.TRIANGLES,0,6,ribs)}}
   gl.bindVertexArray(fv.vao);gl.bindBuffer(gl.ARRAY_BUFFER,fv.b);gl.bufferSubData(gl.ARRAY_BUFFER,0,data,0,(N+extra)*10);u=u0(bird);gl.uniform2f(u.ctr,X,Y);gl.uniform1f(u.S,sc);gl.uniform1f(u.tm,flapT);gl.uniform1f(u.pano,v?1:0);gl.uniform1f(u.boil,Math.floor(ms/110)%50);gl.uniform1f(u.pxs,pxs);gl.uniform1f(u.gain,gain);for(const d of v?[0,1]:[0]){gl.uniform1f(u.dup,d);gl.uniform1f(u.wet,1);gl.drawArraysInstanced(gl.TRIANGLES,0,6,110);gl.uniform1f(u.wet,0);gl.drawArraysInstanced(gl.TRIANGLES,0,6,N+extra)}
   const n=wires(pd,X,Y,sc,pxs,ms);if(n){gl.bindVertexArray(dv.vao);gl.bindBuffer(gl.ARRAY_BUFFER,dv.b);gl.bufferSubData(gl.ARRAY_BUFFER,0,pd,0,n*8);u=u0(perch);gl.uniform1f(u.gain,gain);gl.drawArraysInstanced(gl.TRIANGLES,0,6,n)}
   if(!v)return;gl.disable(gl.BLEND);gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,tex);gl.generateMipmap(gl.TEXTURE_2D);if(!look0)yawOff*=Math.exp(-dt*.5);yaw+=(yawOff+.07*Math.sin(ms/9000)-yaw)*Math.min(1,dt*(look0?12:2));
   gl.viewport(0,0,cv.width,cv.height);gl.bindVertexArray(none);gl.useProgram(roomP.p);u=roomP.u;const fov=clamp(1.36*H/W,.8,1.6);gl.uniform2f(u.res,cv.width,cv.height);gl.uniform1f(u.yaw,yaw);gl.uniform1f(u.flat_,view===2?1:0);gl.uniform1f(u.fov,fov);gl.uniform1f(u.lift,mapH?fov*mapH/H*.8:0);gl.uniform3fv(u.paper,c.paper);gl.uniform3fv(u.floor_,c.floor);gl.uniform1i(u.pic,0);gl.drawArrays(gl.TRIANGLES,0,3);
  };
 }
-/* there is one line, and only a hint of it: a breath of ink that travels with the beat and dries behind it. While recording it is a little longer and a little darker. Without a recording there is none */
+/* the line is a ripple and no more: where the loop is now the paper swells a little, a breath of ink goes over it, and it is gone behind. The rest of the line can hardly be seen. While recording the ripple is a little longer and higher. Without a recording there is none */
 const sagAt=x=>.018*(1-(x/wireX(LEN))**2),wallsOf=()=>view?[0,8]:[0],lapNow=()=>ac?lap(B())/LEN:0;
 function wires(o,X,Y,s,px,ms){
- let n=0;const p=lapNow(),boil=Math.floor(ms/140),x0=wireX(0),x1=wireX(LEN),m=64;
- if(L.wires.length)for(const w0 of wallsOf()){const k=0,y=wireY(0),rec=!!L.rec;
-  for(let j=0;j<m;j++){const u=(j+.5)/m,x=mix(x0,x1,u),jit=Math.sin(j*12.9+k*7+(rec?boil:0))*.0022,near=((p-u)%1+1)%1,q=n++*8;let v=X+(x+w0)*s;if(view)v=((v%PW)+PW)%PW;o[q]=v;o[q+1]=Y+(y+sagAt(x)+jit)*s;o[q+2]=(x1-x0)/m*.5*s;o[q+3]=px;o[q+4]=0;o[q+5]=(.055+(rec?.40:.26)*Math.exp(-near*(rec?6:11)))*Math.min(1,u*10,(1-u)*7);o[q+6]=.10+.45*Math.exp(-near*(rec?9:16));o[q+7]=1}}
+ let n=0;const p=lapNow(),x0=wireX(0),x1=wireX(LEN),m=240,dr_=calm?0:ms/1000;
+ if(L.wires.length)for(const w0 of wallsOf()){const y=wireY(0),rec=!!L.rec;
+  for(let j=0;j<m;j++){const u=(j+.5)/m,x=mix(x0,x1,u),d=((p-u+.12)%1+1)%1-.12,near=d<0?Math.exp(-((d*26)**2)):Math.exp(-d*(rec?6:9)),up=Math.exp(-(((d-.02)*(rec?13:17))**2)),q=n++*8;let v=X+(x+w0)*s;if(view)v=((v%PW)+PW)%PW;
+   o[q]=v;o[q+1]=Y+(y+sagAt(x)+.0045*Math.sin(u*11-dr_*.5)+.0025*Math.sin(u*23+dr_*.33)-(rec?.024:.016)*up)*s;o[q+2]=(x1-x0)/m*.5*s;o[q+3]=px;o[q+4]=0;o[q+5]=(.016+(rec?.20:.12)*near)*smooth(clamp(Math.min(u*7,(1-u)*7),0,1));o[q+6]=.15+.75*near;o[q+7]=1}}
  return n;
 }
 /* the starlings are the ink. They pour out of the flock to where the brush touches the paper, run along the stroke as far as it has been drawn, and lie down in it, thick where it begins and scattered where it runs dry. When it is over they leave from the dry end, and go back the way they came */
@@ -404,13 +818,13 @@ function marks(o,q,ms){
    for(const w0 of copies){if(q>end)return(q-q0)/10;
     const ex=x+w0-P[a],ey=y-P[a+1];
     o[q]=P[a]+ex*land+go*(sway+.12*Math.sin(land*5+h.sd));o[q+1]=P[a+1]+ey*land-go*.05*c;o[q+2]=P[a+2]*(1-land);
-    o[q+3]=mix(ex*1.5,dx*2.6+m.g*.25,run);o[q+4]=mix(ey*3,dy*4.2+m.g*.3,run);o[q+5]=0;o[q+6]=.2*go+.5*pulse*c;o[q+7]=mix(t0,clamp((.22+.30*c+.22*(1-S)+.34*side*m.dens)*(.35+.65*k.ink)*pale,.10,1),land);o[q+8]=c*6+100*Math.round(run*10);o[q+9]=mix(s0,(.47+.46*c*c+.40*tail*c)*clamp(.6+W*7,.75,1.2),land);q+=10}}}
+    o[q+3]=mix(ex*1.5,dx*2.6+m.g*.25,run);o[q+4]=mix(ey*3,dy*4.2+m.g*.3,run);o[q+5]=0;o[q+6]=.2*go+.5*pulse*c;o[q+7]=mix(t0,clamp((.22+.30*c+.22*(1-S)+.34*side*m.dens)*(.16+.84*k.ink)*pale,.07,1),land);o[q+8]=c*6+100*Math.round(run*10);o[q+9]=mix(s0,(.47+.46*c*c+.40*tail*c)*clamp(.6+W*7,.75,1.2),land);q+=10}}}
  return(q-q0)/10;
 }
 
 /* ================= the city, in strokes =================
    One note is one gesture of a brush, and the starlings are the ink. The key touches the paper, how hard it is struck is how much ink there is, holding it draws the line on, the wheels bend and open the hand, and letting go lifts the brush: the line runs dry and scatters into birds. A building is no more than one to four strokes, and the eye does the rest. What is recorded stays; when FULL of the flock has been spent, the whole city falls at the end of that turn and becomes starlings again */
-const FULL=.70,MOST=44;
+const FULL=.13,MOST=30;
 /* the wind: always there, quicker with the tempo, and a gust in it whenever somebody plays */
 let wind=20;function gale(dt){if(!calm)wind+=dt*(.75+.5*bpm()/90+1.5*Math.min(1,M.e)+.8*M.boom)}
 /* what is played without recording is built as well, on the same loop that is always running, but it lives only as long as its sound: it rises with the note, stands while the key is held, and falls the moment it is let go. Only what is recorded stands */
@@ -427,9 +841,9 @@ function pass(ms){
   if(on){e.dur=clamp(b-e.b,.12,LEN*.9);e.end=b;const l=actL[e.i],st=actS[e.i],q=e.path?.at(-1);if(e.dur<LEN*.89&&Math.abs(l-(q?q[1]:e.l))+Math.abs(st-(q?q[2]:e.st))>.02)(e.path??=[]).push([e.dur,l,st])}
   if(!on&&b>=Math.max(e.end,e.b+QUICK)){h.gone=ms;h.slow=1.35}}
 }
-const CITY=new Map(),FREE=new Uint8Array(N).fill(1),ROW=[...Array(N).keys()].sort((a,b)=>uu[a]-uu[b]);let spent=0,due=0,load=0;
-/* birds for a building, out of the part of the flock that is above it */
-function borrow(n,x){const out=[],c=(x/span+1)*.5;for(let j=0;j<n;j++){let k=clamp((c+(Math.random()-.5)*.55)*N|0,0,N-1);for(let g=0;g<N&&(!FREE[ROW[k]]||g<900&&unseen(ROW[k]));g++)k=(k+7)%N;FREE[ROW[k]]=0;out.push(ROW[k])}spent+=n;return out}
+const CITY=new Map(),FREE=new Uint8Array(N).fill(1);let spent=0,due=0,load=0;
+/* a bird for the ink, out of the part of the flock that is above the brush now */
+function borrow(x){let k=-1,best=1e9;for(let j=0,n=0;j<400&&n<12;j++){const q=Math.random()*N|0;if(!FREE[q]||j<300&&unseen(q))continue;n++;const d=Math.abs(P[q*3]-x);if(d<best){best=d;k=q}}if(k<0)k=FREE.indexOf(1);if(k<0)return-1;FREE[k]=0;spent++;return k}
 function settle(e){
  const b0=e.from?e.from-.4:-1e9,h={b0,lap:e.from?Math.floor(b0/LEN):-1,z:0,mist:K.reverb,echo:K.delay,gone:0,slow:1,birds:[],slots:[],pass:!!e.pass,st:[],jobs:[],tau:0,beam:null};
  begin(e,h);CITY.set(e,h);
@@ -440,32 +854,20 @@ function life(e,h){return{age:ac&&h.b0>-1e8?Math.max(0,B()-h.b0):99,fly:h.pass?.
    Nothing here knows what the building is going to be. The hand only knows the present moment: where the brush is, how hard it is pressed, where the wheels are now. Ink that has been laid is never touched again, and every bird keeps the place where it came down. The form is what is left behind */
 const STEP=1/32,DENSE=3900*N/14000;
 const isOn=e=>!e.d&&(open[e.i]?.e===e||(e.pass&&held[e.i]&&LAST[e.i]===e));
-/* the brush comes down: an empty stroke */
-function dip(h,w,ink,dry,flat){const k={x:[],y:[],nx:[],ny:[],ww:[],l:[],S:[],tau:[],w,ink,dry,flat,sd:h.sd+h.st.length*2.7,dist:0,acc:0};h.st.push(k);return k}
-/* the brush moves to x, y. What it leaves there is final. S says how much of its ink is spent, 0 to 1 */
-function lay(h,k,x,y,press,S,tau){
- let n=k.x.length;
- if(n){
-  const x0=k.x[n-1],y0=k.y[n-1],d=Math.hypot(x-x0,y-y0),big=Math.max(.010,k.w*.45);if(d<big*.45)return;
-  if(d>big*1.5){const m=Math.ceil(d/big),S0=k.S[n-1],t0=k.tau[n-1];for(let i=1;i<=m;i++)put_(h,k,mix(x0,x,i/m),mix(y0,y,i/m),press,mix(S0,S,i/m),mix(t0,tau,i/m));return}
- }
- put_(h,k,x,y,press,S,tau);
-}
-function put_(h,k,x,y,press,S,tau){
- const n=k.x.length,w=k.w,soft=k.flat<0;let nx=0,ny=1,d=0;
- if(n){const dx=x-k.x[n-1],dy=y-k.y[n-1];d=Math.hypot(dx,dy)||1e-6;nx=-dy/d;ny=dx/d;k.dist+=d;
-  if(n===1){k.nx[0]=nx;k.ny[0]=ny}else{const ax=k.nx[n-1]+nx,ay=k.ny[n-1]+ny,l=Math.hypot(ax,ay)||1;k.nx[n-1]=ax/l;k.ny[n-1]=ay/l}}
- const D=k.dist,W=w*press*(soft?.42+.58*Math.sqrt(Math.min(1,D/(w*1.1))):1)*(1+(soft?.30:.07)*Math.exp(-((D/(w*1.7))**2)))*(1+.11*Math.sin(D*5.2+k.sd*1.9)+.05*Math.sin(D*14+k.sd));
- k.x.push(x);k.y.push(y);k.nx.push(nx);k.ny.push(ny);k.ww.push(W);k.l.push(D/w);k.S.push(S);k.tau.push(tau);
- /* the ink of this one step: so many birds, and here they stay */
- k.acc+=d*2*(W+.010)*DENSE*(.35+.65*k.ink);
- while(n&&k.acc>=1){k.acc--;if(spent>N*(h.pass?.90:.96))continue;
-  const c=Math.random(),row=Math.random()*14|0,hair=row/13*2-1,i=n-Math.random();
-  if(k.flat>=10&&pane(k,hair,D/w,S)&&c>.08)continue;
-  h.birds.push(...borrow(1,h.X+x));h.slots.push({b:h.birds.at(-1),k,i,hair,c,g:Math.random()-.5,dens:rnd(k.sd*5.3+row),tau:tau-(n-i)*STEP*.5,up:soft?0:Math.max(0,crown(k.flat,hair)*w+(k.flat>=10?.011:0)-D),s:Math.random()*6})}
-}
-/* a planned pull is one the hand has already decided on when it begins: straight down, or a flick */
-function drag_(h,k,f,t0,td,press=1){h.jobs.push({k,f,t0,td,press})}
+/* a stroke of the brush in 35-brush.js, which is left exactly as it came. The hand only moves; the width, the point, the lag, the dry end and the wet edge are what the hair does behind it.
+   Only what is marked there as a choice, and not as a measurement, is chosen here: a wall is pulled with a short blunt brush that holds just enough ink for this one pull, everything else with the long pointed one */
+const BLUNT=(dry,long)=>({lie:1.15,cone:2.4,lag:.55,rise:1.2,reach:Math.min(mix(15,8,dry),mix(1.9,1.15,dry)*long)}),FINE=dry=>({reach:mix(40,20,dry)}),SEC=()=>60/bpm();
+function dip(h,w,ink,dry,flat){const k={w,ink,dry,flat,sd:h.sd+h.st.length*2.7,acc:0,te:[]};h.st.push(k);return k}
+/* the hair has left this point: it is final, and here the starlings come down into the ink */
+const comes=(h,k)=>(i,d)=>{
+ {const a=Math.max(0,i-5),b=Math.min(k.x.length-1,i+5),x=k.x[b]-k.x[a],y=k.y[b]-k.y[a],q=Math.hypot(x,y);if(q>1e-6){k.nx[i]=-y/q;k.ny[i]=x/q}}
+ k.te[i]=h.tau;k.acc+=d*2*(k.ww[i]+.008)*DENSE*(.35+.65*k.ink)*.80;
+ while(k.acc>=1){k.acc--;if(!i||spent>N*(h.pass?.90:.96))continue;
+  const c=Math.random(),row=Math.random()*14|0,hair=row/13*2-1;if(k.flat>=0){const ld=.5-.5*hair*((k.sd*3.7)%1>.5?1:-1);if(Math.random()>(.05+.95*ld**1.7)*(1-.75*clamp(k.S[i]/.8,0,1)))continue}
+  const b=borrow(h.X+k.x[i]);if(b<0)continue;h.birds.push(b);h.slots.push({b,k,i:i-Math.random(),hair,c,g:Math.random()-.5,dens:rnd(k.sd*5.3+row),tau:h.tau,up:0,s:Math.random()*6})}
+};
+/* a planned pull: the hand knows where it wants the ink to go, from the moment it starts */
+function drag_(h,k,f,t0,td,shape='leaf',depth=1){h.jobs.push({k,f,t0,td,shape,depth})}
 function begin(e,h){
  const sd=h.sd=(e.d?DR.indexOf(e.d)*3.3+50:e.i*1.9)+e.t*5.7+1+(h.lap%7)*.83,R=h.R=n=>rnd(sd+n);
  h.by=1-.075*R(20);h.dx=(R(9)-.5)*.12*(h.lap<0?0:1);h.X=wireX(e.t)+h.dx;
@@ -475,40 +877,36 @@ function begin(e,h){
  raise(e,h,g,R);
 }
 /* one stroke of a pointed brush along a path: it comes down heavy and leaves light */
-const flick=(h,f,w,ink,t0,td,dry=.4,end=.30)=>drag_(h,dip(h,w,ink,dry,-1),f,t0,td,t=>{const u=clamp((t-t0)/td,0,1);return mix(1.12,end,u*u)*(1-.22*Math.sin(u*Math.PI))});
-const pullOf=(h,x,y0,y1,w,ink,dry,t0,td,top,e,cols=0)=>wall(h,x,y0-(cols&&top<5?.70*w:0),y1,w,ink,dry,t0,td,e,10*cols+top);
+const flick=(h,f,w,ink,t0,td,dry=.4,end=.30)=>drag_(h,dip(h,w*1.55,ink,dry,-1),f,t0,td*1.5,end>.6?'let_go':'leaf');
+const pullOf=(h,x,y0,y1,w,ink,dry,t0,td,e)=>wall(h,x,y0,y1,w*1.18,ink,dry,t0,td*1.35,e,5);
 /* ---- what the hand hints at ----
-   Not a picture of a city, and not strokes about nothing. A building is one pull of a flat brush for what stands, and one free stroke for what covers it; there may be a pale shadow, or a thin line, and never more. The eye finishes it. The key is the proportion, the wave is the roof, the bite is how dry the brush is and how much paper shows, and how hard it is struck is the ink */
+   Hardly a building: one pale pull that comes down and dissolves before it reaches the ground, and most of the time one thin line above it that is not finished. No windows, no neighbours in detail, no ground. The eye finishes it, or lets it stay ink. The key is the proportion, the wave is the line on top, the bite is how dry the brush is, and how hard it is struck is the ink */
 function raise(e,h,g,R){
- const{w,y0,low,sg,dry,quick:q,v}=g,f=g.wv<.8?0:g.wv<1.6?1:g.wv<2.3?2:5,thin=(.0042+.0042*v+.011*w)*(.85+.4*R(12)),over=.016+.030*R(2)+w*.22,y=u=>y0*u;
- /* what stands: a few pulls of the flat brush side by side, each at its own height and with its own ink, some hardly there. Together they are a piece of a skyline */
- const near=.50+.34*v,far=.17+.16*R(8);
- if(R(6)>.25){const W=w*(.75+.9*R(7)),x=sg*(w*.55+W*.85);pullOf(h,x,y(.46+.34*R(9)),-.03-.05*R(10),W,far,.75,.06,q*.8,5)}
- pullOf(h,0,y0,-.012,w,near,dry,.02,q,f,e,w>.060?3:2);
- if(low>.26&&R(14)>.30){const W=w*(.40+.45*R(15)),x=-sg*(w+W*(.98+.25*R(16)));pullOf(h,x,y(.50+.30*R(17)),-.012-.03*R(18),W,near*(.55+.45*R(19)),Math.min(1,dry+.15),.26,q*.7,R(20)>.6?2:5,null,2)}
- else if(low<=.26&&R(14)>.45){const W=w*(.9+.6*R(15)),x=-sg*W*.9;pullOf(h,x,y(.20+.20*R(17)),-.012,W,near*.75,.7,.26,q*.6,5)}
- /* what covers it: one thin free line, that starts before the wall and ends after it, and lets go */
+ const{w,y0,low,sg,dry,quick:q,v}=g,f=g.wv<.8?0:g.wv<1.6?1:g.wv<2.3?2:5,thin=(.0034+.0034*v+.008*w)*(.85+.4*R(12)),over=.010+.022*R(2)+w*.16;
+ /* a breath of something further away, now and then */
+ if(R(6)>.66){const W=w*(1.1+.9*R(7));pullOf(h,sg*(w*.7+W*.8),y0*(.50+.30*R(9)),y0*(.16+.10*R(10)),W,.11+.07*R(8),.45,.10,q)}
+ pullOf(h,0,y0+w*.55,y0*(.10+.20*R(10)),w*1.12,.30+.32*v,dry*.75,.02,q,e);
+ /* what covers it: a free line, that lets go before it arrives */
+ if(R(14)<.22&&v<.95)return;
  const a=-w-over,b=w+over*(.5+.9*R(11)),roof=f===0?u=>{const t=Math.PI*(.90-.80*u);return[Math.cos(t)*w*1.04,y0-.010-Math.sin(t)*w*.76-.004*u]}
-  :f===1?u=>{const k=.46+.08*R(4),s=u<k?u/k:(u-k)/(1-k),top=y0-w*.74-.013,eave=y0+w*.10;return u<k?[mix(a,w*.04,s),mix(eave,top,s**1.4)]:[mix(w*.04,b,s),mix(top,eave+.006,1-(1-s)**1.4)]}
-  :f===2?u=>[mix(-sg*(w+over*.4),sg*(w+over),u),y0+mix(-w*.76-.010,w*.04,u)-.010*Math.sin(u*Math.PI)]
-  :u=>[mix(a,b,u),y0-.008-.014*u*(R(3)-.2)-.008*(2*u-1)**2];
- flick(h,roof,thin*1.08,1,.22,.20,dry*.85,.22);
- if(R(5)>.66){const x=sg*w*(.2+.4*R(13)),t=y0-(f===5?.004:w*.5);flick(h,u=>[x+.005*u,t-(.04+.08*R(21))*u],.0034,.85,.42,.12,.3,.5)}
+  :f===1?u=>{const k=.46+.08*R(4),s=u<k?u/k:(u-k)/(1-k),top=y0-w*.70-.012,eave=y0+w*.10;return u<k?[mix(a,w*.04,s),mix(eave,top,s**1.4)]:[mix(w*.04,b,s),mix(top,eave+.006,1-(1-s)**1.4)]}
+  :f===2?u=>[mix(-sg*(w+over*.4),sg*(w+over),u),y0+mix(-w*.70-.010,w*.04,u)-.010*Math.sin(u*Math.PI)]
+  :u=>[mix(a,b,u),y0-.008-.014*u*(R(3)-.2)-.008*(2*u-1)**2],part=.66+.30*R(13),from=R(5)>.6?1-part:0;
+ flick(h,u=>roof(from+u*part),thin*1.05,.46+.24*v,.22,.20,dry*.7,.22);
 }
 /* the drums are the street, in one or two touches each: a hut, a pole with its wire, a lamp, a pine. The more a drum is opened, the bigger they are */
 function street(e,h,m,R){
+ m*=.92;
  const x=.05+.03*(R(1)-.5),s=R(2)>.5?1:-1;
- if(e.d==='k'){const w=.046*m,y=-.060*m;pullOf(h,x,y,-.004,w,.50,.5,0,.10,5);flick(h,u=>[x+(u-.46)*w*3.3,y-.004-w*.80*(1-Math.abs(u-.46)/.54)**1.5],.0075*m,1,.06,.13,.4,.4)}
- else if(e.d==='s'){const y=-.29*m,t=.016*(R(3)-.5);flick(h,u=>[x+t*(1-u),y*(1-u)],.0060*m,.95,0,.12,.35,.8);flick(h,u=>[x+t-.05*m+.40*u,y+.030*m+.060*Math.sin(u*Math.PI)-.012*u],.0030,.70,.10,.26,.6,.5)}
- else if(e.d==='h'){const y=-(.17+.05*R(3))*m;flick(h,u=>u<.72?[x+.004*Math.sin(u*5),y*u/.72]:[x+s*.040*m*Math.sin((u-.72)/.28*1.9),y-.024*m*Math.sin((u-.72)/.28*2.6)],.0048*m,.95,0,.15,.3,.9);flick(h,u=>[x+s*(.036+.012*u)*m,y+.004*m+.006*u],.0095*m,1,.14,.03,.2,.8)}
- else{const y=-.13*m;flick(h,u=>[x+.008*Math.sin(u*3)*s,y*1.25*u],.0052*m,.80,0,.10,.5,.5);for(let i=0;i<3;i++){const r=(.058-.015*i)*m,yy=y*(.72+.28*i),d=i&1?-s:s;flick(h,u=>[x+d*r*(2*u-1),yy-.012*m*Math.sin(u*Math.PI)+.012*m*u],(.0165-.0025*i)*m,.88-.22*i,.06+.06*i,.07,.85,.45)}}
+ if(e.d==='k'){const w=.046*m,y=-.060*m;flick(h,u=>[x+(u-.46)*w*3.1,y-.004-w*.80*(1-Math.abs(u-.46)/.54)**1.5],.0070*m,.62,.02,.14,.4,.4)}
+ else if(e.d==='s'){const y=-.29*m,t=.016*(R(3)-.5);flick(h,u=>[x+t*(1-u),y*(1-u*.86)],.0052*m,.55,0,.13,.35,.8);flick(h,u=>[x+t-.02*m+.26*u,y+.030*m+.045*Math.sin(u*Math.PI)-.012*u],.0028,.38,.10,.26,.6,.5)}
+ else if(e.d==='h'){const y=-(.17+.05*R(3))*m;flick(h,u=>u<.72?[x+.004*Math.sin(u*5),y*(.2+.8*u/.72)]:[x+s*.040*m*Math.sin((u-.72)/.28*1.9),y-.024*m*Math.sin((u-.72)/.28*2.6)],.0044*m,.58,0,.16,.3,.9)}
+ else{const y=-.13*m;for(let i=0;i<2;i++){const r=(.056-.018*i)*m,yy=y*(.74+.36*i),d=i?-s:s;flick(h,u=>[x+d*r*(2*u-1),yy-.012*m*Math.sin(u*Math.PI)+.012*m*u],(.0160-.003*i)*m,.55-.18*i,.04+.08*i,.08,.85,.45)}}
 }
-/* the windows are paper the brush has left bare. The same rule is in the shader of the ink */
-const pane=(k,v,l,S)=>{const n=Math.floor(k.flat/10),top=k.flat-n*10;if(n<1||S>.86)return false;const c=(v*.5/.94+.5)*n,r=(l-(top<5?.95:.45))/(2.6/n),i=Math.floor(c),j=Math.floor(r);if(r<0||i<0||i>=n)return false;const p=i*.618+j*.377+k.sd*.731;return p-Math.floor(p)<.03+.17*k.dry&&Math.abs(c-i-.5)<.25&&Math.abs(r-j-.5)<.27};
 const height=(e,h,b)=>-h.g.hi*clamp(.20+(rank(e.i)+pathAt(e,b)[0]*.8)/14.5*.74,.14,1.05);
 function wall(h,x,y0,y1,w,ink,dry,t0,td,e,flat){
- const k=dip(h,w,ink,dry,flat??5),lean=(h.R(5+h.st.length)-.5)*.055,l0=e?.l||0;
- drag_(h,k,(u,t)=>[x+lean*u+.008*Math.sin(u*3.4+k.sd)+(e?clamp((pathAt(e,t)[0]-l0)*.012,-.06,.06)*u:0),mix(y0,y1,u)],t0,td,e?t=>1+.8*(pathAt(e,t)[1]-(e.st||0)):1);
+ const k=dip(h,w,ink,dry,flat??5),lean=(h.R(5+h.st.length)-.5)*.034,l0=e?.l||0;
+ drag_(h,k,u=>[x+lean*u+.008*Math.sin(u*3.4+k.sd)+(e?clamp((pathAt(e,h.tau)[0]-l0)*.012,-.06,.06)*u:0),mix(y0,y1,u)],t0,td,'stop');
 }
 /* the wave is the way the hand travels: arches, peaks, slopes or battlements, one after the other for as long as the note is held */
 const ride=(wv,u)=>{const a=Math.sin(u*Math.PI),b=1-Math.abs(2*u-1),c=u,d=u<.5?1:0;return wv<1?mix(a,b,wv):wv<2?mix(b,c,wv-1):mix(c,d,wv-2)};
@@ -518,20 +916,25 @@ function work(e,h){
  if(h.rest&&!on)return;h.rest=false;const stop=on?age:Math.min(age,Math.max(end,h.tau)+2.5);
  while(h.tau<stop){
   const t=h.tau+=STEP;
-  for(let n=h.jobs.length;n--;){const j=h.jobs[n],u=clamp((t-j.t0)/j.td,0,1);if(t<j.t0)continue;const w=u*(1.35-.35*u),q=j.f(w,t);if(!j.k.x.length){const a=j.f(0,t);lay(h,j.k,a[0],a[1],typeof j.press==='function'?j.press(t):j.press,0,t)}lay(h,j.k,q[0],q[1],typeof j.press==='function'?j.press(t):j.press,w,t);if(u>=1)h.jobs.splice(n,1)}
+  for(let n=h.jobs.length;n--;){const j=h.jobs[n];if(t<j.t0)continue;const sec=SEC();
+   if(!j.p){const wide=j.shape==='stop';j.p=Brush.pull(j.k,j.f,{w:j.k.w,td:j.td*sec,shape:j.shape,depth:j.depth,dry:j.k.dry,water:.5+.9*K.reverb,hair:wide?BLUNT(j.k.dry,Math.hypot(j.f(1)[0]-j.f(0)[0],j.f(1)[1]-j.f(0)[1])/j.k.w):FINE(j.k.dry),enter:wide?.22:undefined,settle:comes(h,j.k)});j.at=0}
+   /* in small steps, so that the ink runs on and does not come in pieces */
+   for(let q=1;q<=4&&!j.p.done;q++){j.at+=STEP*sec/4;j.p.to(j.at,t-STEP*(1-q/4))}
+   if(j.p.done)h.jobs.splice(n,1)}
   if(!g)continue;
   /* still held: the hand goes back up and draws on to the right, at the height the sound has at this moment */
-  if(!h.beam&&!h.ended&&t>=START&&t<end){const k=dip(h,g.bw,1,g.dry*.8,-1),x=h.tip?h.tip[0]:g.w*.96,y=h.tip?h.tip[1]:g.y0*.90;h.beam={k,x,y,x0:x,ph:0,hang:0,since:0,lift:0,t0:t};lay(h,k,x,y,1,0,t)}
+  if(!h.beam&&!h.ended&&t>=START&&t<end){const k=dip(h,g.bw*1.5,.38+.20*g.v,g.dry*.8,-1),br=Brush.on(k,{w:k.w,dry:k.dry,water:.5+.9*K.reverb,hair:FINE(k.dry),settle:comes(h,k)}),x=h.tip?h.tip[0]:g.w*.96,y=h.tip?h.tip[1]:g.y0*.90;h.beam={k,br,x,y,x0:x,ph:0,hang:0,since:0,lift:0,t0:t};br.move(x,y,.42,STEP*SEC(),t)}
   const b=h.beam;
   if(b){
-   const edge=h.X+b.x>wireX(LEN)+.05,letGo=t>=end||edge||b.lift>0,[,st]=pathAt(e,t),A=.15*(1+.7*st)*(1-Math.exp(-b.k.dist/.16)),speed=per*.92*(1+1.3*Math.exp(-(t-b.t0)*3.2));
+   const edge=h.X+b.x>wireX(LEN)+.05,letGo=t>=end||edge||b.lift>0,[,st]=pathAt(e,t),A=.15*(1+.7*st)*(1-Math.exp(-(b.k.dist||0)/.16)),speed=per*.92*(1+1.3*Math.exp(-(t-b.t0)*3.2));
    if(letGo)b.lift+=STEP/.20;
    b.x+=speed*STEP;b.since+=speed*STEP;b.ph+=speed*STEP/ARCH;let post=b.ph>=1;if(post)b.ph-=1;
    b.y+=(height(e,h,Math.min(t,end))*.90-A*ride(g.wv,b.ph)-b.y)*.30;
-   lay(h,b.k,b.x,b.y+.03*b.lift**2,(1+1.3*st)*(1-.62*clamp(b.lift,0,1)),Math.min(1,(1-Math.exp(-b.k.dist/1.3))*.62+.45*clamp(b.lift,0,1)),t);
-   if(b.lift>=1){post=b.since>.16;h.tip=[b.x,b.y];h.beam=null;h.ended=true;h.drawn=b.k.dist;h.full=edge}
+   /* the hand presses a little deeper where the line begins to climb, as hands do, and comes away while it is still moving */
+   b.br.move(b.x,b.y+.03*b.lift**2,clamp((.17+.55*st+.30*(.5+.5*Math.cos(b.ph*TAU))**1.6)*(1-smooth(clamp(b.lift,0,1))),0,1),STEP*SEC(),t);
+   if(b.lift>=1){b.br.up();const n=b.k.x.length-1;post=b.since>.16&&n>0;h.tip=n>0?[b.k.x[n],b.k.y[n]]:[b.x,b.y];h.beam=null;h.ended=true;h.drawn=b.k.dist;h.full=edge}
    /* the end of an arch needs something to stand on */
-   if(post){const n=h.st.length;wall(h,b.x-.02,b.y+g.bw*.4,-.02-.10*h.R(n),g.bw*(.70+.35*h.R(n+3)),.62-.25*h.R(n+6),Math.min(1,g.dry+.2),t,g.quick);b.since=0}
+   if(post){const n=h.st.length,m=b.k.x.length-1,px_=m>0?b.k.x[m]:b.x,py_=m>0?b.k.y[m]:b.y;if(h.R(n+2)>.35)wall(h,px_-.01,py_+g.bw*.3,py_*(.62-.30*h.R(n)),g.bw*(.80+.40*h.R(n+3)),.30-.12*h.R(n+6),Math.min(1,g.dry+.1),t,g.quick);b.since=0}
   }else if(!h.ended&&t>=end&&t>=START){h.ended=true;h.drawn=0}
   if(on&&h.ended&&!h.full&&t<end)h.ended=false;
  }
@@ -541,7 +944,9 @@ function work(e,h){
 function tumble(ms){
  due=0;const going=!!L.rec;for(const i in open)delete open[i];L.wires=[];L.rec=null;if(going){L.rec={ev:[]};L.wires.push(L.rec)}
  for(const[e,h]of CITY)if(!h.gone){h.gone=ms+900*(1-Math.min(1,Math.abs(wireX(e.t))/wireX(LEN)))+260*h.z*.3+rnd(e.t*9+(e.i||0))*350;h.slow=2.3}
- M.boom=.95;E.after=1.15;look();
+ M.boom=.95;E.after=1.15;
+ /* they burst out of the middle and rise */
+ form="sheet";DANCER.flash({strength:1.4,x:0,y:.3});DANCER.rise();look();
 }
 let ribs=0;
 function city(o,X,Y,s,ms,dt,hx,rib){
@@ -563,7 +968,7 @@ const busy=[...CITY.values()].some(h=>h.gone&&h.slow>2);if(load<1)due=0;else if(
  const beat=ac?Math.exp(-(((B()%1)+1)%1)*5):0,r=.115*(1+.025*beat+.05*M.e+.02*Math.sin(q*.31));put(.592*hx+.035*Math.sin(q*.117),-.60-r+.045*Math.sin(q*.083+1),2*r,2*r,-1,.94,1,q*.045);
  cloud(4,.42,-.80,1.5,.22,.052,.40);
  const all=[...CITY].sort((a,b)=>b[1].z-a[1].z||a[1].b0-b[1].b0),shake=due?clamp(1-(due-B())/LEN,0,1):0;
- ribs=0;const edge=rib.length-22;
+ ribs=0;const edge=rib.length-24;
  for(const[e,h]of all){
   /* nothing that has been painted moves. When a new layer comes, the older ink only dries paler */
   const to=Math.max(0,laps.indexOf(h.lap));h.z+=(Math.min(6,h.gone?h.z:to)-h.z)*Math.min(1,dt*.6);if(!h.gone)work(e,h);h.X=wireX(e.t)+h.dx;
@@ -571,12 +976,17 @@ const busy=[...CITY.values()].some(h=>h.gone&&h.slow>2);if(load<1)due=0;else if(
   /* the paper takes the ink a moment after the birds have come down on it, and gives it up when they rise */
   const soak=(t,g)=>{let a=clamp((l.age-g*.25-t-l.fly*.80)/.20,0,1);if(left)a*=1-clamp((left-(1-t/T)*.26-.02)/.24,0,1);return a},ring=t=>since>=0&&since<9?Math.exp(-(((since-t)*3.2)**2)):0;
   for(let g=echo;g>=0;g--)for(const k of h.st){
-   if(k.x.length<2||soak(k.tau[0],g)<=0&&soak(k.tau.at(-1),g)<=0&&!left)continue;
+   if(!k.x||k.x.length<2||soak(k.tau[0],g)<=0&&soak(k.tau.at(-1),g)<=0&&!left)continue;
+   const N_=k.x.length,sec=SEC(),skip=Math.max(1,Math.round(Math.max(.45*k.w,.0065)/(.1*k.w))),
+    /* under the hair there is only a wet shine. When the hair has gone the ink is there, and its wet edge goes on walking into the paper */
+    ink=i=>{const a=soak(k.tau[i],g);return a<=0?0:a*(.30+.70*(k.te[i]===undefined?0:clamp((l.age-g*.25-k.te[i]-l.fly*.35)/.22,0,1)))},
+    open_=i=>k.ww[i]*(k.te[i]===undefined?1:.35+.65*smooth(clamp((l.age-g*.25-l.fly*.80-k.tau[i])/Math.max(.05,k.te[i]-k.tau[i]),0,1))),
+    wet_=i=>Math.min(1.1*k.ww[i],Brush.halo(k,i,Math.max(0,l.age-g*.25-k.tau[i])*sec));
    for(const w0 of copies){
     const off=X+(h.X+w0+g*.11)*s,mid=k.x[0]*s+off,sh=view?-Math.floor(mid/PW)*PW:0,m=mid+sh,dup=view&&(m<250||m>PW-950)?[sh,sh+(m<PW/2?PW:-PW)]:[sh],gy=Y+(h.by-g*.02)*s;
-    for(const d of dup){let fa=soak(k.tau[0],g);for(let i=0;i<k.x.length-1;i++){const q=ribs*21,j=i+1,fb=soak(k.tau[j],g);if(q>edge)break;if(fa<=0&&fb<=0){fa=fb;continue}
-     rib[q]=k.x[i]*s+off+d;rib[q+1]=k.y[i]*s+gy;rib[q+2]=k.x[j]*s+off+d;rib[q+3]=k.y[j]*s+gy;rib[q+4]=k.nx[i]*k.ww[i]*s;rib[q+5]=k.ny[i]*k.ww[i]*s;rib[q+6]=k.nx[j]*k.ww[j]*s;rib[q+7]=k.ny[j]*k.ww[j]*s;
-     rib[q+8]=k.l[i];rib[q+9]=k.l[j];rib[q+10]=k.S[i];rib[q+11]=k.S[j];rib[q+12]=k.sd;rib[q+13]=k.ink*pale*.42**g;rib[q+14]=k.dry;rib[q+15]=wet;rib[q+16]=fa;rib[q+17]=fb;rib[q+18]=ring(k.tau[i]);rib[q+19]=ring(k.tau[j]);rib[q+20]=k.flat;ribs++;fa=fb}}}}}
+    for(const d of dup){let i=0,fa=ink(0),wa=open_(0),ha=wet_(0);while(i<N_-1){const q=ribs*23,j=Math.min(N_-1,i+(i<skip||i>N_-1-skip?Math.ceil(skip/3):skip)),fb=ink(j),wb=open_(j),hb=wet_(j);if(q>edge)break;if(fa<=0&&fb<=0){i=j;fa=fb;wa=wb;ha=hb;continue}
+     rib[q]=k.x[i]*s+off+d;rib[q+1]=k.y[i]*s+gy;rib[q+2]=k.x[j]*s+off+d;rib[q+3]=k.y[j]*s+gy;rib[q+4]=k.nx[i]*wa*s;rib[q+5]=k.ny[i]*wa*s;rib[q+6]=k.nx[j]*wb*s;rib[q+7]=k.ny[j]*wb*s;
+     rib[q+8]=k.l[i];rib[q+9]=k.l[j];rib[q+10]=k.S[i];rib[q+11]=k.S[j];rib[q+12]=k.sd;rib[q+13]=k.ink*pale*.42**g;rib[q+14]=k.dry;rib[q+15]=wet;rib[q+16]=fa;rib[q+17]=fb;rib[q+18]=ring(k.tau[i]);rib[q+19]=ring(k.tau[j]);rib[q+20]=k.flat;rib[q+21]=ha/Math.max(wa,.12*k.w);rib[q+22]=hb/Math.max(wb,.12*k.w);ribs++;i=j;fa=fb;wa=wb;ha=hb}}}}}
  cloud(8,0,.86,2.4,.20,-.11,.36,1);
  return n;
 }
